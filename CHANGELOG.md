@@ -1,0 +1,8 @@
+# Changelog
+
+## 0.1.0 (WIP — Clean-Room Lazy JIT Bring-Up)
+- Initial clean-room on-device Cranelift ARM64/x86-64 Lazy JIT port of **Resident Evil 2 / Biohazard RE:2** (PC Steam DX11 non-RT branch, AppID `883710`) for Android (`ch.plum.re2recomp`).
+- Added automatic mega-function chunk splitting (`MAX_INSNS = 4096`) in `jit/src/decoder.rs` for RE Engine's 455–579 KB reflection functions.
+- Implemented RE Engine Win64 runtime additions (`runtime/src/re2_compat.c`), including ABI-exact `CONCRT140.dll` `_Concurrent_queue_base_v4`, `amd_ags_x64.dll` fallback, cross-frame guest `setjmp`/`longjmp`, cached `IDXGIFactory1`, read-only-safe `game_overlay` COW redirection, and offline `ISteamRemoteStorage014` save persistence.
+- Built bilingual EN + DE Android launcher (`ch.plum.re2recomp`) with removable SD-card support (`getExternalFilesDirs`), SAF folder & ZIP/ZIP64 importer, Graphics Presets (`Low / Balanced / High`), Resolution scaling (`540p / 720p / 900p / Native`), FPS cap (`30 / 60`), `libadrenotools` Vulkan driver selector (`Auto` Adreno-6xx Turnip / `Bundled Turnip` / `System` / `Custom .zip/.so` import), accessible saves (`Android/media/ch.plum.re2recomp/saves`), Clear JIT Cache, 1-Tap Copy Log with 6-line diagnostic header, and RE2 touch gamepad overlay with D-Pad quick-weapon slots.
+- Verified on Linux x86-64 host through boot logos, interactive setup wizard, real-time 3D rain-lit Leon/Claire character select, difficulty select, and 3D level loading (`55,000+` JIT functions, `61` compute shaders, live WASAPI audio). Real Android hardware gameplay verification pending before release.
