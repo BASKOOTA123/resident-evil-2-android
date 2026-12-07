@@ -14,6 +14,8 @@ import android.widget.RelativeLayout;
 import org.libsdl.app.SDLActivity;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 
 /**
  * Runs Resident Evil 2 / Biohazard RE:2 via Clean-Room Cranelift Lazy JIT:
@@ -28,12 +30,57 @@ public class Re2Activity extends SDLActivity {
         return new String[] { "SDL3", "main" };
     }
 
+    static boolean hasBundledAot(android.content.Context ctx) {
+        try {
+            String[] list = ctx.getAssets().list("aot");
+            if (list != null) {
+                for (String f : list) {
+                    if (f != null && f.endsWith(".bin")) return true;
+                }
+            }
+        } catch (Throwable ignored) { }
+        return false;
+    }
+
+    static void seedBundledAotCache(android.content.Context ctx, File cacheDir) {
+        if (ctx == null || cacheDir == null) return;
+        try {
+            String[] list = ctx.getAssets().list("aot");
+            if (list == null || list.length == 0) return;
+            if (!cacheDir.exists()) cacheDir.mkdirs();
+            byte[] buf = new byte[262144];
+            for (String name : list) {
+                if (name == null || !name.endsWith(".bin")) continue;
+                File out = new File(cacheDir, name);
+                long assetLen = -1;
+                try (android.content.res.AssetFileDescriptor afd = ctx.getAssets().openFd("aot/" + name)) {
+                    assetLen = afd.getLength();
+                } catch (Throwable ignored) { }
+                if (out.exists() && assetLen > 0 && out.length() >= assetLen) continue;
+                File tmp = new File(cacheDir, name + ".tmp");
+                try (InputStream is = ctx.getAssets().open("aot/" + name);
+                     FileOutputStream fos = new FileOutputStream(tmp)) {
+                    int n;
+                    while ((n = is.read(buf)) > 0) fos.write(buf, 0, n);
+                }
+                if (out.exists()) out.delete();
+                if (tmp.renameTo(out)) {
+                    Log.i("RE2Recomp", "Seeded bundled ARM64 AOT bundle: " + out.getName() + " (" + (out.length() >> 20) + " MiB)");
+                }
+            }
+        } catch (Throwable t) {
+            Log.w("RE2Recomp", "seedBundledAotCache failed: " + t);
+        }
+    }
+
     @Override protected String[] getArguments() {
         String g = getIntent() != null ? getIntent().getStringExtra("game_dir") : null;
         String u = getIntent() != null ? getIntent().getStringExtra("user_dir") : null;
+        String userPath = u != null ? u : Launcher.userDir(this).getAbsolutePath();
+        seedBundledAotCache(this, new File(userPath, "jit_cache"));
         return new String[] {
             g != null ? g : Launcher.gameDir(this).getAbsolutePath(),
-            u != null ? u : Launcher.userDir(this).getAbsolutePath()
+            userPath
         };
     }
 

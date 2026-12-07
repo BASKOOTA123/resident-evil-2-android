@@ -24,6 +24,9 @@ android {
             keepDebugSymbols += "**/libvulkan_turnip.so"
         }
     }
+    androidResources {
+        noCompress += "bin"
+    }
     val ks = System.getenv("RE2_KEYSTORE")
     signingConfigs {
         if (ks != null) create("own") {

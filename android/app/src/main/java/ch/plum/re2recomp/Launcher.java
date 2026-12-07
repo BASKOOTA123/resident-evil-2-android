@@ -252,9 +252,10 @@ public class Launcher extends Activity {
         SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
         StringBuilder sb = new StringBuilder();
         sb.append("=== Resident Evil 2 Android Diagnostic Header ===\n");
+        boolean hasAot = Re2Activity.hasBundledAot(this);
         sb.append("App: v").append(BuildConfig.VERSION_NAME)
           .append(" (code ").append(BuildConfig.VERSION_CODE)
-          .append(BuildConfig.LAZY_JIT ? ", Lazy JIT re2jit-v4" : ", AOT").append(")\n");
+          .append(hasAot ? ", ARM64 AOT + Lazy JIT re2jit-v4" : (BuildConfig.LAZY_JIT ? ", Lazy JIT re2jit-v4" : ", AOT")).append(")\n");
         sb.append("Device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
           .append(" (Android ").append(Build.VERSION.RELEASE).append(" / API ").append(Build.VERSION.SDK_INT).append(")\n");
         sb.append("Launcher Settings: res=").append(p.getString(PREF_RES, "720"))
@@ -335,7 +336,7 @@ public class Launcher extends Activity {
         col.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText(getString(BuildConfig.LAZY_JIT ? R.string.subtitle_lazy : R.string.subtitle_aot, BuildConfig.VERSION_NAME));
+        sub.setText(getString((!BuildConfig.LAZY_JIT || Re2Activity.hasBundledAot(this)) ? R.string.subtitle_aot : R.string.subtitle_lazy, BuildConfig.VERSION_NAME));
         sub.setTextColor(Color.rgb(182, 174, 170));
         sub.setPadding(0, 0, 0, dp(14));
         col.addView(sub);
