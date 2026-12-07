@@ -39,6 +39,7 @@ void w64_xinput_set(int idx, int connected, uint16_t buttons, uint8_t lt, uint8_
 extern __thread uint8_t *w64_teb;
 CPU *w64_cpu(void);
 const char *w64_current_hostfn(void);
+int w64_user32_mode(int i, int *w, int *h);
 
 static void on_fault(int sig, siginfo_t *si, void *uc)
 {
@@ -331,17 +332,18 @@ static void mkdirs(const char *path)
     mkdir(buf, 0777);
 }
 
-/* Seed a mobile-friendly re2_config.ini into <userdir>/game_overlay/ on first run or when the
- * user switches Graphics Preset / FPS cap in the launcher (original PC game directory stays RO). */
+/* Seed re2_config.ini into <userdir>/game_overlay/ on first run or whenever the user
+ * switches Resolution, Graphics Preset, or FPS cap in the launcher (original PC folder stays RO).
+ * Uses exact RE Engine DX11 INI keys & inverted boolean indices (0 = On, 1 = Off) verified on device. */
 static void seed_re2_config(const char *userdir, int sw, int sh, int fps_cap, const char *preset)
 {
     char dir[1400], p[1500], mp[1500];
     snprintf(dir, sizeof dir, "%s/game_overlay", userdir);
     mkdirs(dir);
     snprintf(p, sizeof p, "%s/re2_config.ini", dir);
-    snprintf(mp, sizeof mp, "%s/.cfg_re2_v1", userdir);
+    snprintf(mp, sizeof mp, "%s/.cfg_re2_v3", userdir);
     char want_sig[128], have_sig[128] = "";
-    snprintf(want_sig, sizeof want_sig, "%s:%d:%dx%d\n", preset ? preset : "low", fps_cap, sw, sh);
+    snprintf(want_sig, sizeof want_sig, "%s:%d:%dx%d\n", preset ? preset : "balanced", fps_cap, sw, sh);
     FILE *mf = fopen(mp, "rb");
     if (mf) {
         size_t n = fread(have_sig, 1, sizeof have_sig - 1, mf);
@@ -350,51 +352,81 @@ static void seed_re2_config(const char *userdir, int sw, int sh, int fps_cap, co
     }
     if (access(p, F_OK) == 0 && strcmp(have_sig, want_sig) == 0) return;
 
-    int tex = 0, shd = 0, ao = 0, vol = 0, refl = 0, ssss = 0, dof = 0, aa = 0;
-    if (preset && strcmp(preset, "high") == 0) {
-        tex = 2; shd = 2; ao = 1; vol = 1; refl = 1; ssss = 1; dof = 1; aa = 1;
-    } else if (preset && strcmp(preset, "balanced") == 0) {
-        tex = 1; shd = 1; ao = 1; vol = 0; refl = 1; ssss = 1; dof = 0; aa = 1;
+    int res_idx = 0;
+    for (int i = 0, mw = 0, mh = 0; w64_user32_mode(i, &mw, &mh); i++) {
+        if (mw == sw && mh == sh) res_idx = i;
     }
-    int fr = (fps_cap == 30) ? 0 : 1; /* 0 = 30 FPS, 1 = 60 FPS */
+
+    /* Default: Balanced (High 3 GB textures, 8x AF, High mesh/shadows, HBAO+, Low Volumetrics,
+     * SSR, SSSS, Contact Shadows, FXAA+TAA, FSR 1.0 Ultra Quality -> ~60 fps on Snapdragon 8 Elite). */
+    int tex = 5, samp = 4, mesh = 2, aa = 3, shd = 3, ao = 2, flare = 0;
+    int vol = 1, refl = 0, ssss = 0, dof = 1, cshd = 0, part = 0, fsr = 1;
+    if (preset && strcmp(preset, "low") == 0) {
+        /* Crisp 1 GB textures + 2x AF + Shadow Cache + FSR Quality for locked 60 fps & mid-range GPUs. */
+        tex = 3; samp = 2; mesh = 1; aa = 1; shd = 1; ao = 0; flare = 1;
+        vol = 0; refl = 1; ssss = 1; dof = 1; cshd = 1; part = 1; fsr = 2;
+    } else if (preset && strcmp(preset, "high") == 0) {
+        /* High PC fidelity: 4 GB textures, 16x AF, Max mesh/shadows, HBAO+, Mid Volumetrics, Native 100%. */
+        tex = 6; samp = 5; mesh = 3; aa = 3; shd = 4; ao = 2; flare = 0;
+        vol = 2; refl = 0; ssss = 0; dof = 0; cshd = 0; part = 0; fsr = 0;
+    }
+    /* RE2 PCFrame_Rate: 0 = 30 FPS, 1 = 60 FPS, 2 = Variable (Android Vulkan FIFO paces cleanly at 60 Hz). */
+    int fr = (fps_cap == 30) ? 0 : 2;
     FILE *f = fopen(p, "wb");
     if (!f) return;
     fprintf(f,
+        "[Render]\r\n"
+        "Capability=DirectX11\r\n"
+        "TargetPlatform=DirectX11\r\n"
+        "MainMenu=True\r\n"
+        "LastCrashReport=\r\n"
         "[RenderConfig]\r\n"
+        "RenderConfigEnable=True\r\n"
+        "NormalWindowResolution=%d,%d\r\n"
+        "FullScreenMode=False\r\n"
+        "WindowMode=Borderless\r\n"
+        "VSync=False\r\n"
+        "FramerateSetting=%s\r\n"
         "PCDXver=DirectX11\r\n"
         "PCColorSpace=0\r\n"
-        "PCWindowMode=1\r\n"
-        "PCResolution=%dx%d\r\n"
-        "PCRefreshRate=60.00Hz\r\n"
+        "PCWindowMode=2\r\n"
+        "PCResolution=%d\r\n"
+        "PCRefreshRate=0\r\n"
         "PCFrame_Rate=%d\r\n"
-        "PCVSync=0\r\n"
-        "PCRenderingMethod=1\r\n"
-        "PCImage_Quality=0\r\n"
+        "PCVSync=1\r\n"
+        "PCRenderingMethod=0\r\n"
+        "PCImage_Quality=5\r\n"
         "PCTextureQuality=%d\r\n"
         "PCSamplerQuality=%d\r\n"
         "PCMeshQuality=%d\r\n"
         "PCAntiAliasing=%d\r\n"
-        "PCMotionBlurEnable=0\r\n"
+        "PCMotionBlurEnable=1\r\n"
         "PCShadowQuality=%d\r\n"
-        "PCShadowCacheEnable=1\r\n"
+        "PCShadowCacheEnable=0\r\n"
         "PCAOSetting=%d\r\n"
-        "PCBloomEnable=1\r\n"
-        "PCLensFlareEnable=0\r\n"
+        "PCBloomEnable=0\r\n"
+        "PCLensFlareEnable=%d\r\n"
         "PCVolumeLight=%d\r\n"
         "PCReflection=%d\r\n"
         "PCSSSS=%d\r\n"
         "PCDOF=%d\r\n"
-        "PCLensDistortion=0\r\n"
-        "PCFilmGrainNoise=0\r\n"
-        "PCContactShadow=0\r\n"
-        "PCParticleLight=1\r\n"
+        "PCLensDistortion=2\r\n"
+        "PCFilmGrainNoise=1\r\n"
+        "PCContactShadow=%d\r\n"
+        "PCParticleLight=%d\r\n"
+        "PCGIReflection=0\r\n"
+        "PCRaytracingReflection=0\r\n"
+        "PCFidelityFXResolution=%d\r\n"
+        "PCRaytracingAO=0\r\n"
         "[Display]\r\n"
         "HDRmode=0\r\n",
-        sw, sh, fr, tex, tex, shd, aa, shd, ao, vol, refl, ssss, dof);
+        sw, sh, (fps_cap == 30) ? "FIXING30" : "VARIABLE",
+        res_idx, fr, tex, samp, mesh, aa, shd, ao, flare, vol, refl, ssss, dof, cshd, part, fsr);
     fclose(f);
     mf = fopen(mp, "wb");
     if (mf) { fputs(want_sig, mf); fclose(mf); }
-    w64_log("[android] wrote re2_config.ini (DX11, %dx%d, preset=%s, %d fps)", sw, sh, preset ? preset : "low", fps_cap);
+    w64_log("[android] wrote re2_config.ini (DX11 Borderless %dx%d, preset=%s, %d fps, fsr=%d, tex=%d)",
+            sw, sh, preset ? preset : "balanced", fps_cap, fsr, tex);
 }
 
 __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
@@ -405,6 +437,8 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     mkdir(w64_userdir, 0777);
     setenv("DXVK_STATE_CACHE_PATH", w64_userdir, 0);
     setenv("DXVK_LOG_PATH", w64_userdir, 0);
+    /* Avoid unnecessary mid-frame render-pass splits on tile-based mobile GPUs (Adreno/Mali). */
+    setenv("HP_DXVK_IMPLICIT_FLUSH", "0", 0);
     {
         char errp[1200];
         snprintf(errp, sizeof errp, "%s/stderr.log", w64_userdir);
@@ -432,8 +466,8 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
             fputs(
                 "d3d11.disableMsaa = True\n"
                 "d3d11.relaxedBarriers = True\n"
-                "d3d11.constantBufferRangeCheck = True\n"
-                "d3d11.floatControls = False\n", cf);
+                "d3d11.floatControls = False\n"
+                "dxgi.maxFrameLatency = 3\n", cf);
             fclose(cf);
             setenv("DXVK_CONFIG_FILE", confp, 0);
         }
@@ -461,18 +495,18 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     const char *fps_env = getenv("W64_FPS_CAP");
     int fps_cap = (fps_env && atoi(fps_env) == 30) ? 30 : 60;
     const char *preset = getenv("W64_GFX_PRESET");
-    if (!preset || !*preset) preset = "low";
-    seed_re2_config(w64_userdir, g_sw, g_sh, fps_cap, preset);
+    if (!preset || !*preset) preset = "balanced";
     w64_user32_set_screen(g_sw, g_sh);
     hp_wsi_set_screen((uint32_t)g_sw, (uint32_t)g_sh);
     char scr[32];
     snprintf(scr, sizeof scr, "%dx%d", g_sw, g_sh);
     setenv("W64_SCREEN", scr, 1);
+    seed_re2_config(w64_userdir, g_sw, g_sh, fps_cap, preset);
 
     /* Self-describing startup diagnostic header (also persisted for 1-Tap Copy Log). */
     w64_log("[diag] GPU: %s", re2GetDetectedGpu());
     w64_log("[diag] %s", re2GetVulkanDriverSummary());
-    w64_log("[diag] Render: %dx%d | Preset: %s | FPS cap: %d | JIT: re2jit-v3", g_sw, g_sh, preset, fps_cap);
+    w64_log("[diag] Render: %dx%d | Preset: %s | FPS cap: %d | JIT: re2jit-v4", g_sw, g_sh, preset, fps_cap);
     w64_log("[diag] Game: %s | User: %s | Saves: %s", w64_gamedir, w64_userdir,
             getenv("W64_SAVEDIR") ? getenv("W64_SAVEDIR") : "(default)");
     {
@@ -480,7 +514,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
         snprintf(diagp, sizeof diagp, "%s/last_diag.txt", w64_userdir);
         FILE *df = fopen(diagp, "w");
         if (df) {
-            fprintf(df, "GPU: %s\n%s\nRender: %dx%d | Preset: %s | FPS: %d | JIT: re2jit-v3\n",
+            fprintf(df, "GPU: %s\n%s\nRender: %dx%d | Preset: %s | FPS: %d | JIT: re2jit-v4\n",
                     re2GetDetectedGpu(), re2GetVulkanDriverSummary(), g_sw, g_sh, preset, fps_cap);
             fclose(df);
         }
@@ -497,7 +531,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
 
     for (;;) {
         SDL_Event e;
-        if (!SDL_WaitEventTimeout(&e, 200)) continue;
+        if (!SDL_WaitEvent(&e)) break;
         switch (e.type) {
         case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP:
             key(&e.key);

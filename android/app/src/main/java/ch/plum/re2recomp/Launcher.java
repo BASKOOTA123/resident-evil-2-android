@@ -169,7 +169,7 @@ public class Launcher extends Activity {
     private void updateSettingButtons() {
         SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
 
-        String preset = p.getString(PREF_PRESET, "low");
+        String preset = p.getString(PREF_PRESET, "balanced");
         int pStr = R.string.preset_low;
         if ("balanced".equals(preset)) pStr = R.string.preset_balanced;
         else if ("high".equals(preset)) pStr = R.string.preset_high;
@@ -243,11 +243,11 @@ public class Launcher extends Activity {
         sb.append("=== Resident Evil 2 Android Diagnostic Header ===\n");
         sb.append("App: v").append(BuildConfig.VERSION_NAME)
           .append(" (code ").append(BuildConfig.VERSION_CODE)
-          .append(BuildConfig.LAZY_JIT ? ", Lazy JIT re2jit-v3" : ", AOT").append(")\n");
+          .append(BuildConfig.LAZY_JIT ? ", Lazy JIT re2jit-v4" : ", AOT").append(")\n");
         sb.append("Device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
           .append(" (Android ").append(Build.VERSION.RELEASE).append(" / API ").append(Build.VERSION.SDK_INT).append(")\n");
         sb.append("Launcher Settings: res=").append(p.getString(PREF_RES, "720"))
-          .append(" preset=").append(p.getString(PREF_PRESET, "low"))
+          .append(" preset=").append(p.getString(PREF_PRESET, "balanced"))
           .append(" fps=").append(p.getInt(PREF_FPS, 60))
           .append(" driver=").append(p.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto"))
           .append(" touch=").append(p.getString(PREF_TOUCH, "auto")).append('\n');
@@ -370,7 +370,7 @@ public class Launcher extends Activity {
         presetBtn = new Button(this);
         presetBtn.setOnClickListener(v -> {
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-            String cur = p.getString(PREF_PRESET, "low");
+            String cur = p.getString(PREF_PRESET, "balanced");
             String next = "low".equals(cur) ? "balanced" : "balanced".equals(cur) ? "high" : "low";
             p.edit().putString(PREF_PRESET, next).apply();
             updateSettingButtons();
@@ -556,7 +556,7 @@ public class Launcher extends Activity {
         i.putExtra("user_dir", userDir(this).getAbsolutePath());
         i.putExtra("save_dir", saveDir(this).getAbsolutePath());
         i.putExtra("res_mode", p.getString(PREF_RES, "720"));
-        i.putExtra("gfx_preset", p.getString(PREF_PRESET, "low"));
+        i.putExtra("gfx_preset", p.getString(PREF_PRESET, "balanced"));
         i.putExtra("fps_cap", p.getInt(PREF_FPS, 60));
         i.putExtra("touch_mode", p.getString(PREF_TOUCH, "auto"));
         VulkanDriverManager.CustomDriver cd = VulkanDriverManager.findSelected(this, p);

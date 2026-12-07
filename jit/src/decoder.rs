@@ -13,6 +13,8 @@ pub struct MappedPe {
     pub pdata: Vec<(u64, u64)>,
     /// Function start VAs whose `.pdata` unwind info carries UNW_FLAG_EHANDLER or UNW_FLAG_UHANDLER.
     pub eh_funcs: HashSet<u64>,
+    /// Sorted non-writable PE section `[lo, hi)` ranges (`.text`, `.rdata`, `.pdata`) — immutable at runtime.
+    pub ro_ranges: Vec<(u64, u64)>,
     pub code_lo: u64,
     pub code_hi: u64,
 }
@@ -24,6 +26,7 @@ impl MappedPe {
     pub unsafe fn from_memory(base: u64, bytes: *const u8, size: usize) -> Self {
         let mut pdata = Vec::new();
         let mut eh_funcs = HashSet::new();
+        let mut ro_ranges = Vec::new();
         let mut code_lo = base.saturating_add(0x1000);
         let mut code_hi = base.saturating_add(size as u64);
 
@@ -71,12 +74,24 @@ impl MappedPe {
                         }
                         let vsize = u32::from_le_bytes(slice[o + 8..o + 12].try_into().unwrap()) as u64;
                         let rva = u32::from_le_bytes(slice[o + 12..o + 16].try_into().unwrap()) as u64;
+                        let raw_sz = u32::from_le_bytes(slice[o + 16..o + 20].try_into().unwrap()) as u64;
                         let chars = u32::from_le_bytes(slice[o + 36..o + 40].try_into().unwrap());
+                        let span = if vsize > 0 { vsize } else { raw_sz };
                         if (chars & 0x2000_0000) != 0 {
                             min_x = min_x.min(base + rva);
-                            max_x = max_x.max(base + rva + vsize);
+                            max_x = max_x.max(base + rva + span);
+                        }
+                        // IMAGE_SCN_MEM_WRITE = 0x8000_0000: non-writable sections (.text/.rdata/.pdata)
+                        // never change concurrently during execution and need no ARM64 TSO barriers.
+                        if (chars & 0x8000_0000) == 0 && span > 0 {
+                            let lo = base + rva;
+                            let hi = (base + rva + span).min(base + size as u64);
+                            if lo < hi {
+                                ro_ranges.push((lo, hi));
+                            }
                         }
                     }
+                    ro_ranges.sort_unstable_by_key(|&(lo, _)| lo);
                     if min_x < max_x {
                         code_lo = min_x;
                         code_hi = max_x;
@@ -91,6 +106,7 @@ impl MappedPe {
             size,
             pdata,
             eh_funcs,
+            ro_ranges,
             code_lo,
             code_hi,
         }
@@ -142,6 +158,8 @@ pub struct DecodedFunction {
     pub instructions: BTreeMap<u64, Instruction>,
     /// Basic-block entry PCs (entry + all internal branch targets + post-branch fallthroughs).
     pub block_starts: BTreeSet<u64>,
+    /// Non-writable PE section `[lo, hi)` ranges from the owning image.
+    pub ro_ranges: Vec<(u64, u64)>,
 }
 
 /// Decode a bounded CFG starting at `entry` using `iced-x86`.
@@ -267,5 +285,6 @@ pub fn decode_function(pe: &MappedPe, entry: u64, stop_pc: u64) -> Result<Decode
         bound_hi,
         instructions,
         block_starts,
+        ro_ranges: pe.ro_ranges.clone(),
     })
 }

@@ -267,7 +267,7 @@ static const w64_export_t more_exports[] = {
     { "IPHLPAPI.DLL", "GetAdaptersAddresses", iphlp_none }, { "IPHLPAPI.DLL", "GetNetworkParams", iphlp_none },
     { "IPHLPAPI.DLL", "GetIfEntry", iphlp_none },
     { "HID.DLL", "HidD_GetHidGuid", HidD_GetHidGuid_ },
-    { "SETUPAPI.dll", "SetupDiGetClassDevsA", SetupDiGetClassDevsA_ }, { "SETUPAPI.dll", "SetupDiEnumDeviceInterfaces", SetupDiEnum_ },
+    { "SETUPAPI.dll", "SetupDiGetClassDevsA", SetupDiGetClassDevsA_ },
     { "SETUPAPI.dll", "SetupDiEnumDeviceInfo", SetupDiEnum_ }, { "SETUPAPI.dll", "SetupDiDestroyDeviceInfoList", Ok1_ },
     { "IMM32.dll", "ImmGetContext", ret0 }, { "IMM32.dll", "ImmReleaseContext", Ok1_ },
     { "IMM32.dll", "ImmAssociateContext", ret0 }, { "IMM32.dll", "ImmAssociateContextEx", Ok1_ },

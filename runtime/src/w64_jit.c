@@ -82,6 +82,7 @@ extern int32_t w64_jit_call_raw(SeCpu *c, uint64_t target);
 extern void w64_jit_stats(uint64_t *compiled_out, uint64_t *cached_out);
 
 extern void dispatch(CPU *c, uint64_t target);
+extern int w64_native_call_fast_r(uint64_t *r, uint64_t fn);
 
 /* ---- register sync between w64 CPU and Cranelift SeCpu ---- */
 static inline void sync_w64_to_se(SeCpu *sc, const CPU *c)
@@ -163,9 +164,13 @@ static int32_t se_xgetbv_cb(void *ctx, uint32_t xcr, uint64_t *out)
  * (HLE sentinels 0xE5E3xxxx, DXVK native COM vtables, or return sentinel 0). */
 static int32_t se_dispatch_bridge(SeCpu *sc, uint64_t target)
 {
+    uint64_t ret_addr = rd64(sc->r[4]);
+    if (__builtin_expect(w64_native_call_fast_r(sc->r, target), 1)) {
+        sc->rip = ret_addr;
+        return SE_OK;
+    }
     CPU *c = (CPU *)sc->execution_context;
     if (!c) c = w64_cpu();
-    uint64_t ret_addr = rd64(sc->r[4]);
     sync_se_to_w64(c, sc);
     dispatch(c, target);
     sync_w64_to_se(sc, c);

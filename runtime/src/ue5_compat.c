@@ -1098,20 +1098,339 @@ static void k32_GetGeoInfoW_(CPU *c)
     if (A(2) && AI(3) >= 3) memcpy(AP(2), us, sizeof us);
     RET(3);
 }
+static pthread_mutex_t g_ini_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void ini_mkdirs_for(const char *path)
+{
+    char t[1400];
+    snprintf(t, sizeof t, "%s", path);
+    for (char *p = t + 1; *p; p++)
+        if (*p == '/') { *p = 0; mkdir(t, 0777); *p = '/'; }
+}
+
+static void ini_resolve_path(const char *win_file, char *out, size_t cap, int for_write)
+{
+    char tmp[1400];
+    w64_host_path(win_file, tmp, sizeof tmp);
+    if (for_write && w64_userdir[0] && w64_gamedir[0]) {
+        size_t gl = strlen(w64_gamedir);
+        if (!strncmp(tmp, w64_gamedir, gl) && (tmp[gl] == '/' || tmp[gl] == 0)) {
+            snprintf(out, cap, "%s/game_overlay%s", w64_userdir, tmp + gl);
+            ini_mkdirs_for(out);
+            return;
+        }
+    }
+    snprintf(out, cap, "%s", tmp);
+}
+
+static char *ini_load_utf8(const char *path, size_t *out_len)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    if (sz < 0 || sz > (4 << 20)) { fclose(f); return NULL; }
+    fseek(f, 0, SEEK_SET);
+    uint8_t *raw = (uint8_t *)malloc((size_t)sz + 2);
+    if (!raw) { fclose(f); return NULL; }
+    size_t n = fread(raw, 1, (size_t)sz, f);
+    fclose(f);
+    raw[n] = 0; raw[n + 1] = 0;
+    if (n >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
+        size_t wlen = (n - 2) / 2;
+        char *u8 = w16_to_utf8((const uint16_t *)(raw + 2), (int)wlen);
+        free(raw);
+        if (out_len) *out_len = u8 ? strlen(u8) : 0;
+        return u8;
+    }
+    if (n >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
+        memmove(raw, raw + 3, n - 3);
+        n -= 3;
+        raw[n] = 0;
+    }
+    if (out_len) *out_len = n;
+    return (char *)raw;
+}
+
+static char *ini_trim(char *s)
+{
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n')) s[--n] = 0;
+    return s;
+}
+
+static int ini_lookup(const char *path, const char *sec, const char *key, char *val, size_t vcap)
+{
+    size_t len = 0;
+    char *buf = ini_load_utf8(path, &len);
+    if (!buf) return 0;
+    int in_sec = 0, found = 0;
+    char *p = buf;
+    while (*p) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = 0;
+        char *line = ini_trim(p);
+        if (line[0] == '[') {
+            char *rb = strchr(line + 1, ']');
+            if (rb) {
+                *rb = 0;
+                char *sname = ini_trim(line + 1);
+                in_sec = (strcasecmp(sname, sec) == 0);
+            }
+        } else if (in_sec && line[0] != 0 && line[0] != ';' && line[0] != '#') {
+            char *eq = strchr(line, '=');
+            if (eq) {
+                *eq = 0;
+                char *k = ini_trim(line);
+                if (strcasecmp(k, key) == 0) {
+                    char *v = ini_trim(eq + 1);
+                    size_t vn = strlen(v);
+                    if (vn >= 2 && ((v[0] == '"' && v[vn - 1] == '"') || (v[0] == '\'' && v[vn - 1] == '\''))) {
+                        v[vn - 1] = 0;
+                        v++;
+                    }
+                    snprintf(val, vcap, "%s", v);
+                    found = 1;
+                    break;
+                }
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    free(buf);
+    return found;
+}
+
+static uint32_t ini_enum_to_w16(const char *path, const char *sec, uint16_t *out, uint32_t cap)
+{
+    if (cap < 2) { if (cap == 1) out[0] = 0; return 0; }
+    size_t len = 0;
+    char *buf = ini_load_utf8(path, &len);
+    if (!buf) { out[0] = 0; out[1] = 0; return 0; }
+    uint32_t pos = 0;
+    int in_sec = 0;
+    char *p = buf;
+    while (*p && pos + 2 < cap) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = 0;
+        char *line = ini_trim(p);
+        if (line[0] == '[') {
+            char *rb = strchr(line + 1, ']');
+            if (rb) {
+                *rb = 0;
+                char *sname = ini_trim(line + 1);
+                if (!sec) {
+                    size_t w = utf8_to_w16(sname, out + pos, (size_t)(cap - pos - 1));
+                    pos += (uint32_t)w;
+                    if (pos + 1 < cap) out[pos++] = 0;
+                } else {
+                    in_sec = (strcasecmp(sname, sec) == 0);
+                }
+            }
+        } else if (sec && in_sec && line[0] != 0 && line[0] != ';' && line[0] != '#') {
+            char *eq = strchr(line, '=');
+            if (eq) {
+                *eq = 0;
+                char *k = ini_trim(line);
+                if (*k) {
+                    size_t w = utf8_to_w16(k, out + pos, (size_t)(cap - pos - 1));
+                    pos += (uint32_t)w;
+                    if (pos + 1 < cap) out[pos++] = 0;
+                }
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    free(buf);
+    if (pos == 0) { out[0] = 0; out[1] = 0; return 0; }
+    if (pos >= cap - 1) pos = cap - 2;
+    out[pos] = 0;
+    out[pos + 1] = 0;
+    return pos;
+}
+
 static void k32_GetPrivateProfileStringW_(CPU *c)
 {
-    /* Return default string lpDefault (A(2)) into lpReturnedString (A(3), size nSize A(4)) */
-    const uint16_t *def = AW(2);
+    /* DWORD GetPrivateProfileStringW(lpAppName, lpKeyName, lpDefault, lpReturnedString, nSize, lpFileName) */
+    const uint16_t *wapp = AW(0), *wkey = AW(1), *wdef = AW(2), *wfile = AW(5);
     uint16_t *out = (uint16_t *)AP(3);
     uint32_t cap = AU(4);
     if (!out || !cap) RET(0);
-    if (!def) { out[0] = 0; RET(0); }
+    if (wfile && *wfile) {
+        char *f8 = w16_to_utf8(wfile, -1);
+        char path[1400];
+        ini_resolve_path(f8, path, sizeof path, 0);
+        char *sec8 = wapp ? w16_to_utf8(wapp, -1) : NULL;
+        char *key8 = wkey ? w16_to_utf8(wkey, -1) : NULL;
+        if (!sec8 || !key8) {
+            pthread_mutex_lock(&g_ini_mu);
+            uint32_t n = ini_enum_to_w16(path, sec8, out, cap);
+            pthread_mutex_unlock(&g_ini_mu);
+            free(sec8); free(key8); free(f8);
+            RET(n);
+        }
+        char val[1024];
+        pthread_mutex_lock(&g_ini_mu);
+        int ok = ini_lookup(path, sec8, key8, val, sizeof val);
+        pthread_mutex_unlock(&g_ini_mu);
+        if (getenv("W64_INI_LOG")) {
+            char *def8 = wdef ? w16_to_utf8(wdef, -1) : NULL;
+            w64_log("[ini] Get [%s] %s = %s (file=%s, def=%s)", sec8, key8, ok ? val : "(default)", f8, def8 ? def8 : "");
+            free(def8);
+        }
+        free(sec8); free(key8); free(f8);
+        if (ok) {
+            size_t n = utf8_to_w16(val, out, (size_t)cap);
+            RET((uint32_t)n);
+        }
+    }
+    if (!wdef) { out[0] = 0; RET(0); }
     uint32_t i = 0;
-    for (; i + 1 < cap && def[i]; i++) out[i] = def[i];
+    for (; i + 1 < cap && wdef[i]; i++) out[i] = wdef[i];
+    /* Win32 strips trailing spaces from lpDefault when returning default */
+    while (i > 0 && out[i - 1] == ' ') i--;
     out[i] = 0;
     RET(i);
 }
-static void k32_GetPrivateProfileIntW_(CPU *c) { RET(AU(2)); }
+
+static void k32_GetPrivateProfileIntW_(CPU *c)
+{
+    /* UINT GetPrivateProfileIntW(lpAppName, lpKeyName, nDefault, lpFileName) */
+    const uint16_t *wapp = AW(0), *wkey = AW(1), *wfile = AW(3);
+    int32_t def = AI(2);
+    if (!wapp || !wkey || !wfile || !*wfile) RET((uint32_t)def);
+    char *f8 = w16_to_utf8(wfile, -1);
+    char *sec8 = w16_to_utf8(wapp, -1);
+    char *key8 = w16_to_utf8(wkey, -1);
+    char path[1400], val[256];
+    ini_resolve_path(f8, path, sizeof path, 0);
+    pthread_mutex_lock(&g_ini_mu);
+    int ok = ini_lookup(path, sec8, key8, val, sizeof val);
+    pthread_mutex_unlock(&g_ini_mu);
+    free(f8); free(sec8); free(key8);
+    if (!ok || !val[0]) RET((uint32_t)def);
+    char *end = NULL;
+    long v = strtol(val, &end, 0);
+    RET((uint32_t)(end != val ? (int32_t)v : def));
+}
+
+static void k32_WritePrivateProfileStringW_(CPU *c)
+{
+    /* BOOL WritePrivateProfileStringW(lpAppName, lpKeyName, lpString, lpFileName) */
+    const uint16_t *wapp = AW(0), *wkey = AW(1), *wval = AW(2), *wfile = AW(3);
+    if (!wfile || !*wfile) RET(0);
+    if (!wapp && !wkey && !wval) RET(1); /* flush */
+    char *f8 = w16_to_utf8(wfile, -1);
+    char *sec8 = wapp ? w16_to_utf8(wapp, -1) : NULL;
+    char *key8 = wkey ? w16_to_utf8(wkey, -1) : NULL;
+    char *val8 = wval ? w16_to_utf8(wval, -1) : NULL;
+    if (!sec8) { free(f8); free(key8); free(val8); RET(0); }
+
+    char rpath[1400], wpath[1400];
+    ini_resolve_path(f8, rpath, sizeof rpath, 0);
+    ini_resolve_path(f8, wpath, sizeof wpath, 1);
+
+    /* Never let in-game preset changes switch re2_config.ini to DirectX12 (DXVK D3D11 backend only). */
+    if (key8 && val8 &&
+        (strcasecmp(key8, "TargetPlatform") == 0 || strcasecmp(key8, "PCDXver") == 0 || strcasecmp(key8, "Capability") == 0) &&
+        strncasecmp(val8, "DirectX12", 9) == 0) {
+        free(val8);
+        val8 = strdup("DirectX11");
+    }
+
+    if (getenv("W64_INI_LOG")) {
+        w64_log("[ini] Write [%s] %s = %s (file=%s -> %s)", sec8, key8 ? key8 : "(del-sec)", val8 ? val8 : "(del-key)", f8, wpath);
+    }
+
+    pthread_mutex_lock(&g_ini_mu);
+    size_t len = 0;
+    char *buf = ini_load_utf8(rpath, &len);
+    size_t out_cap = (buf ? len : 0) + (sec8 ? strlen(sec8) : 0) + (key8 ? strlen(key8) : 0) + (val8 ? strlen(val8) : 0) + 256;
+    char *out = (char *)malloc(out_cap);
+    size_t opos = 0;
+    if (!out) { free(buf); pthread_mutex_unlock(&g_ini_mu); free(f8); free(sec8); free(key8); free(val8); RET(0); }
+
+    int in_sec = 0, sec_seen = 0, key_written = 0;
+    if (buf) {
+        char *p = buf;
+        while (*p) {
+            char *nl = strchr(p, '\n');
+            size_t raw_len = nl ? (size_t)(nl - p) : strlen(p);
+            char *line_copy = (char *)malloc(raw_len + 1);
+            memcpy(line_copy, p, raw_len);
+            line_copy[raw_len] = 0;
+            if (raw_len > 0 && line_copy[raw_len - 1] == '\r') line_copy[raw_len - 1] = 0;
+            char tbuf[1024];
+            snprintf(tbuf, sizeof tbuf, "%s", line_copy);
+            char *t = ini_trim(tbuf);
+
+            int skip = 0;
+            if (t[0] == '[') {
+                char *rb = strchr(t + 1, ']');
+                if (rb) {
+                    *rb = 0;
+                    char *sn = ini_trim(t + 1);
+                    if (in_sec && key8 && val8 && !key_written) {
+                        opos += (size_t)snprintf(out + opos, out_cap - opos, "%s=%s\r\n", key8, val8);
+                        key_written = 1;
+                    }
+                    in_sec = (strcasecmp(sn, sec8) == 0);
+                    if (in_sec) {
+                        sec_seen = 1;
+                        if (!key8) skip = 1; /* deleting entire section */
+                    }
+                }
+            } else if (in_sec) {
+                if (!key8) {
+                    skip = 1;
+                } else if (t[0] != 0 && t[0] != ';' && t[0] != '#') {
+                    char *eq = strchr(t, '=');
+                    if (eq) {
+                        *eq = 0;
+                        char *k = ini_trim(t);
+                        if (strcasecmp(k, key8) == 0) {
+                            skip = 1;
+                            if (val8 && !key_written) {
+                                opos += (size_t)snprintf(out + opos, out_cap - opos, "%s=%s\r\n", key8, val8);
+                                key_written = 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!skip) {
+                if (opos + raw_len + 4 > out_cap) {
+                    out_cap = (out_cap + raw_len + 256) * 2;
+                    out = (char *)realloc(out, out_cap);
+                }
+                opos += (size_t)snprintf(out + opos, out_cap - opos, "%s\r\n", line_copy);
+            }
+            free(line_copy);
+            if (!nl) break;
+            p = nl + 1;
+        }
+        free(buf);
+    }
+    if (key8 && val8 && !key_written) {
+        size_t need = strlen(sec8) + strlen(key8) + strlen(val8) + 16;
+        if (opos + need > out_cap) { out_cap = opos + need + 128; out = (char *)realloc(out, out_cap); }
+        if (!sec_seen) opos += (size_t)snprintf(out + opos, out_cap - opos, "[%s]\r\n", sec8);
+        opos += (size_t)snprintf(out + opos, out_cap - opos, "%s=%s\r\n", key8, val8);
+    }
+    FILE *wf = fopen(wpath, "wb");
+    int ok = 0;
+    if (wf) {
+        ok = (fwrite(out, 1, opos, wf) == opos);
+        fclose(wf);
+    }
+    free(out);
+    pthread_mutex_unlock(&g_ini_mu);
+    free(f8); free(sec8); free(key8); free(val8);
+    RET(ok ? 1 : 0);
+}
 static void k32_MoveFileExA_(CPU *c)
 {
     char p1[1024], p2[1024];
@@ -1485,7 +1804,7 @@ static const w64_export_t ue5_compat_exports[] = {
     { "KERNEL32.dll", "GetGeoInfoW", k32_GetGeoInfoW_ },
     { "KERNEL32.dll", "GetPrivateProfileStringW", k32_GetPrivateProfileStringW_ },
     { "KERNEL32.dll", "GetPrivateProfileIntW", k32_GetPrivateProfileIntW_ },
-    { "KERNEL32.dll", "WritePrivateProfileStringW", u_ret1_ },
+    { "KERNEL32.dll", "WritePrivateProfileStringW", k32_WritePrivateProfileStringW_ },
     { "KERNEL32.dll", "MoveFileExA", k32_MoveFileExA_ },
     { "KERNEL32.dll", "GetTempFileNameA", k32_GetTempFileNameA_ },
     { "KERNEL32.dll", "GetDllDirectoryW", u_ret0_ },

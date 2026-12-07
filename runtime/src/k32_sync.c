@@ -39,6 +39,8 @@ uint64_t w64_thread_id(void);
  * Page runs of 64 KB granules, first fit, coalescing free list; freed runs are punched out so
  * the pages go back to the system at once. */
 #include <sys/syscall.h>
+#include <sys/prctl.h>
+#include <signal.h>
 #include <linux/falloc.h>
 #include <linux/futex.h>
 #include <fcntl.h>
@@ -512,20 +514,26 @@ static void DeleteCriticalSection_(CPU *c)
 }
 
 /* ------------------------------------------------------------------ SRW locks + condition variables */
-typedef struct { pthread_mutex_t m; pthread_cond_t cv; int readers, writer, wwait; } srw_t;
+/* Lock-free atomic + Linux futex SRW lock: uncontended Acquire/Release costs 1 atomic CAS/store
+ * with zero pthread_mutex overhead and zero spurious FUTEX_WAKE broadcasts.
+ * state layout: 0 = unlocked, SRW_WRITER = exclusive lock, 1..0x3FFFFFFF = shared reader count. */
+#define SRW_WRITER 0x80000000u
+typedef struct {
+    _Atomic uint32_t state;
+    _Atomic uint32_t waiters;   /* threads entering/in FUTEX_WAIT(&state, ...) */
+    _Atomic uint32_t wwait;     /* writers waiting to acquire (writer preference) */
+} srw_t;
 typedef struct { pthread_mutex_t m; pthread_cond_t cv; uint64_t seq; } cond_t;
 static pthread_mutex_t g_lazy_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static srw_t *srw_of(uint64_t p)
 {
     srw_t *s = (srw_t *)(uintptr_t)__atomic_load_n((uint64_t *)(uintptr_t)p, __ATOMIC_ACQUIRE);
-    if (s) return s;
+    if (__builtin_expect(s != NULL, 1)) return s;
     pthread_mutex_lock(&g_lazy_mu);
     s = (srw_t *)(uintptr_t)rd64(p);
     if (!s) {
         s = calloc(1, sizeof *s);
-        pthread_mutex_init(&s->m, NULL);
-        pthread_cond_init(&s->cv, NULL);
         __atomic_store_n((uint64_t *)(uintptr_t)p, (uint64_t)(uintptr_t)s, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_lazy_mu);
@@ -534,7 +542,7 @@ static srw_t *srw_of(uint64_t p)
 static cond_t *cond_of(uint64_t p)
 {
     cond_t *s = (cond_t *)(uintptr_t)__atomic_load_n((uint64_t *)(uintptr_t)p, __ATOMIC_ACQUIRE);
-    if (s) return s;
+    if (__builtin_expect(s != NULL, 1)) return s;
     pthread_mutex_lock(&g_lazy_mu);
     s = (cond_t *)(uintptr_t)rd64(p);
     if (!s) {
@@ -548,33 +556,100 @@ static cond_t *cond_of(uint64_t p)
 }
 static void srw_lock_x(srw_t *s)
 {
-    pthread_mutex_lock(&s->m);
-    s->wwait++;
-    while (s->writer || s->readers) pthread_cond_wait(&s->cv, &s->m);
-    s->wwait--;
-    s->writer = 1;
-    pthread_mutex_unlock(&s->m);
+    uint32_t z = 0;
+    if (__builtin_expect(atomic_compare_exchange_strong_explicit(
+            &s->state, &z, SRW_WRITER, memory_order_acquire, memory_order_relaxed), 1))
+        return;
+    atomic_fetch_add_explicit(&s->wwait, 1, memory_order_relaxed);
+    for (int spin = 0; spin < 64; spin++) {
+        z = 0;
+        if (atomic_compare_exchange_weak_explicit(
+                &s->state, &z, SRW_WRITER, memory_order_acquire, memory_order_relaxed)) {
+            atomic_fetch_sub_explicit(&s->wwait, 1, memory_order_relaxed);
+            return;
+        }
+#if defined(__aarch64__)
+        __asm__ __volatile__("yield" ::: "memory");
+#endif
+    }
+    atomic_fetch_add_explicit(&s->waiters, 1, memory_order_seq_cst);
+    for (;;) {
+        uint32_t cur = atomic_load_explicit(&s->state, memory_order_acquire);
+        if (cur == 0) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &s->state, &cur, SRW_WRITER, memory_order_acquire, memory_order_relaxed)) {
+                atomic_fetch_sub_explicit(&s->waiters, 1, memory_order_relaxed);
+                atomic_fetch_sub_explicit(&s->wwait, 1, memory_order_relaxed);
+                return;
+            }
+            continue;
+        }
+        syscall(SYS_futex, (uint32_t *)&s->state, FUTEX_WAIT_PRIVATE, cur, NULL, NULL, 0);
+    }
 }
 static void srw_lock_s(srw_t *s)
 {
-    pthread_mutex_lock(&s->m);
-    while (s->writer || s->wwait) pthread_cond_wait(&s->cv, &s->m);
-    s->readers++;
-    pthread_mutex_unlock(&s->m);
+    uint32_t cur = atomic_load_explicit(&s->state, memory_order_relaxed);
+    if (__builtin_expect((cur & SRW_WRITER) == 0 &&
+                         atomic_load_explicit(&s->wwait, memory_order_relaxed) == 0, 1)) {
+        if (__builtin_expect(atomic_compare_exchange_weak_explicit(
+                &s->state, &cur, cur + 1, memory_order_acquire, memory_order_relaxed), 1))
+            return;
+    }
+    for (int spin = 0; spin < 64; spin++) {
+        cur = atomic_load_explicit(&s->state, memory_order_relaxed);
+        if ((cur & SRW_WRITER) == 0 && atomic_load_explicit(&s->wwait, memory_order_relaxed) == 0) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &s->state, &cur, cur + 1, memory_order_acquire, memory_order_relaxed))
+                return;
+            continue;
+        }
+#if defined(__aarch64__)
+        __asm__ __volatile__("yield" ::: "memory");
+#endif
+    }
+    atomic_fetch_add_explicit(&s->waiters, 1, memory_order_seq_cst);
+    for (;;) {
+        cur = atomic_load_explicit(&s->state, memory_order_acquire);
+        if ((cur & SRW_WRITER) == 0) {
+            if (atomic_load_explicit(&s->wwait, memory_order_relaxed) == 0) {
+                if (atomic_compare_exchange_weak_explicit(
+                        &s->state, &cur, cur + 1, memory_order_acquire, memory_order_relaxed)) {
+                    atomic_fetch_sub_explicit(&s->waiters, 1, memory_order_relaxed);
+                    return;
+                }
+                continue;
+            }
+            /* Writer waiting while state==0: yield instead of FUTEX_WAIT(&state, 0) to avoid ABA. */
+            if (cur == 0) {
+                sched_yield();
+                continue;
+            }
+        }
+        syscall(SYS_futex, (uint32_t *)&s->state, FUTEX_WAIT_PRIVATE, cur, NULL, NULL, 0);
+    }
 }
 static void srw_unlock_x(srw_t *s)
 {
-    pthread_mutex_lock(&s->m);
-    s->writer = 0;
-    pthread_cond_broadcast(&s->cv);
-    pthread_mutex_unlock(&s->m);
+    atomic_store_explicit(&s->state, 0, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
+    if (__builtin_expect(atomic_load_explicit(&s->waiters, memory_order_relaxed) != 0, 0))
+        syscall(SYS_futex, (uint32_t *)&s->state, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0);
 }
 static void srw_unlock_s(srw_t *s)
 {
-    pthread_mutex_lock(&s->m);
-    if (s->readers > 0) s->readers--;
-    if (!s->readers) pthread_cond_broadcast(&s->cv);
-    pthread_mutex_unlock(&s->m);
+    uint32_t cur = atomic_load_explicit(&s->state, memory_order_relaxed);
+    while ((cur & SRW_WRITER) == 0 && cur > 0) {
+        if (atomic_compare_exchange_weak_explicit(
+                &s->state, &cur, cur - 1, memory_order_release, memory_order_relaxed)) {
+            if (cur == 1) {
+                atomic_thread_fence(memory_order_seq_cst);
+                if (__builtin_expect(atomic_load_explicit(&s->waiters, memory_order_relaxed) != 0, 0))
+                    syscall(SYS_futex, (uint32_t *)&s->state, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0);
+            }
+            return;
+        }
+    }
 }
 static void AcquireSRWLockExclusive_(CPU *c) { srw_lock_x(srw_of(A(0))); RETV(); }
 static void AcquireSRWLockShared_(CPU *c) { srw_lock_s(srw_of(A(0))); RETV(); }
@@ -583,19 +658,23 @@ static void ReleaseSRWLockShared_(CPU *c) { srw_unlock_s(srw_of(A(0))); RETV(); 
 static void TryAcquireSRWLockExclusive_(CPU *c)
 {
     srw_t *s = srw_of(A(0));
-    pthread_mutex_lock(&s->m);
-    int ok = !s->writer && !s->readers;
-    if (ok) s->writer = 1;
-    pthread_mutex_unlock(&s->m);
+    uint32_t z = 0;
+    int ok = atomic_compare_exchange_strong_explicit(
+        &s->state, &z, SRW_WRITER, memory_order_acquire, memory_order_relaxed);
     RET(ok);
 }
 static void TryAcquireSRWLockShared_(CPU *c)
 {
     srw_t *s = srw_of(A(0));
-    pthread_mutex_lock(&s->m);
-    int ok = !s->writer && !s->wwait;
-    if (ok) s->readers++;
-    pthread_mutex_unlock(&s->m);
+    uint32_t cur = atomic_load_explicit(&s->state, memory_order_relaxed);
+    int ok = 0;
+    while ((cur & SRW_WRITER) == 0 && atomic_load_explicit(&s->wwait, memory_order_relaxed) == 0) {
+        if (atomic_compare_exchange_weak_explicit(
+                &s->state, &cur, cur + 1, memory_order_acquire, memory_order_relaxed)) {
+            ok = 1;
+            break;
+        }
+    }
     RET(ok);
 }
 
@@ -1107,6 +1186,9 @@ static void *thread_main(void *arg)
 {
     thr_t *t = arg;
     pid_t ktid = (pid_t)syscall(SYS_gettid);
+    char tname[16];
+    snprintf(tname, sizeof tname, "g_%llx", (unsigned long long)(t->start & 0xFFFFFFFFull));
+    prctl(PR_SET_NAME, tname, 0, 0, 0);
     pthread_mutex_lock(&t->obj->mu);
     t->obj->linux_tid = ktid;
     int apply_nice = t->obj->has_nice;

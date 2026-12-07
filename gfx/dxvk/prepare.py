@@ -900,6 +900,58 @@ replace("src/dxvk/dxvk_context.cpp",
         "  void DxvkContext::dispatchIndirect(\n          VkDeviceSize      offset) {\n"
         "    if (hpAdrenoSkipMegaCs(m_device, m_state.cp.shaders.cs)) return;\n")
 
+# ---- Qualcomm Adreno VK_EXT_memory_budget quirk & UMA Android VRAM cap ---------
+# Adreno proprietary Vulkan drivers advertise VK_EXT_memory_budget but can report
+# heapBudget[i] == 0, causing DXGI QueryVideoMemoryInfo() to return 0.00 GB Budget
+# and forcing RE Engine into Low-VRAM eviction mode with a red "0.00 GB" warning.
+# Fall back to 60% of the physical heap size whenever heapBudget is 0, and cap
+# reported local VRAM on Android UMA devices at 8 GiB so high-RAM handhelds stay
+# safely inside Android LMK headroom while unlocking High textures cleanly.
+replace("src/dxvk/dxvk_adapter.cpp",
+        "      if (m_hasMemoryBudget) {\n"
+        "        info.heaps[i].memoryBudget    = memBudget.heapBudget[i];\n"
+        "        info.heaps[i].memoryAllocated = memBudget.heapUsage[i];\n"
+        "      } else {\n"
+        "        info.heaps[i].memoryBudget    = memProps.memoryProperties.memoryHeaps[i].size;\n"
+        "        info.heaps[i].memoryAllocated = m_heapAlloc[i].load();\n"
+        "      }",
+        "      VkDeviceSize heapSize = memProps.memoryProperties.memoryHeaps[i].size;\n"
+        "      if (m_hasMemoryBudget && memBudget.heapBudget[i] > 0) {\n"
+        "        info.heaps[i].memoryBudget    = memBudget.heapBudget[i];\n"
+        "        info.heaps[i].memoryAllocated = memBudget.heapUsage[i];\n"
+        "      } else {\n"
+        "        info.heaps[i].memoryBudget    = (heapSize * 6) / 10;\n"
+        "        info.heaps[i].memoryAllocated = m_heapAlloc[i].load();\n"
+        "      }")
+replace("src/dxgi/dxgi_adapter.cpp",
+        "    pVideoMemoryInfo->AvailableForReservation = pVideoMemoryInfo->Budget / 2;\n"
+        "    pVideoMemoryInfo->CurrentReservation      = m_memReservation[segmentId];\n"
+        "    return S_OK;",
+        "#ifdef __ANDROID__\n"
+        "    if (MemorySegmentGroup == DXGI_MEMORY_SEGMENT_GROUP_LOCAL) {\n"
+        "      const UINT64 kUmaMax = 8ull << 30;\n"
+        "      if (pVideoMemoryInfo->Budget > kUmaMax)\n"
+        "        pVideoMemoryInfo->Budget = kUmaMax;\n"
+        "    }\n"
+        "#endif\n"
+        "    static bool s_loggedVmem = false;\n"
+        "    if (!s_loggedVmem && MemorySegmentGroup == DXGI_MEMORY_SEGMENT_GROUP_LOCAL) {\n"
+        "      s_loggedVmem = true;\n"
+        "      Logger::info(str::format(\"DXGI: QueryVideoMemoryInfo(LOCAL) budget=\",\n"
+        "        (pVideoMemoryInfo->Budget >> 20), \" MiB usage=\",\n"
+        "        (pVideoMemoryInfo->CurrentUsage >> 20), \" MiB\"));\n"
+        "    }\n"
+        "    pVideoMemoryInfo->AvailableForReservation = pVideoMemoryInfo->Budget / 2;\n"
+        "    pVideoMemoryInfo->CurrentReservation      = m_memReservation[segmentId];\n"
+        "    return S_OK;")
+replace("src/dxgi/dxgi_adapter.cpp",
+        "    pDesc->DedicatedVideoMemory           = deviceMemory;",
+        "#ifdef __ANDROID__\n"
+        "    if (deviceMemory > (8ull << 30))\n"
+        "      deviceMemory = (8ull << 30);\n"
+        "#endif\n"
+        "    pDesc->DedicatedVideoMemory           = deviceMemory;")
+
 # ---- Custom Vulkan driver hook (libadrenotools / Turnip / user custom .zip/.so) ----------------
 replace("src/vulkan/vulkan_loader.cpp",
         "  static const PFN_vkGetInstanceProcAddr GetInstanceProcAddr = vkGetInstanceProcAddr;\n",

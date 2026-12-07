@@ -538,19 +538,12 @@ pub unsafe extern "C" fn se_jit_call_nt_guest(c: *mut SeCpu, target: u64, resume
     core::ptr::write_unaligned(new_rsp as *mut u64, resume);
 
     cpu.call_depth += 1;
-    let mut rc = nt_dispatch_one(c, target, resume, new_rsp);
-    while rc == SE_TAIL_PENDING && cpu.error == SE_OK {
-        let next = cpu.rip;
-        rc = nt_dispatch_one(c, next, resume, cpu.r[4]);
+    let rc = nt_dispatch_one(c, target, resume, new_rsp);
+    if rc == SE_OK && cpu.rip == resume {
+        cpu.call_depth -= 1;
+        return SE_OK;
     }
-    cpu.call_depth -= 1;
-    if rc != SE_OK {
-        return rc;
-    }
-    if cpu.rip != resume {
-        return SE_TAIL_PENDING;
-    }
-    SE_OK
+    nt_finish_call(c, rc, resume)
 }
 
 /// Fast parallel NT TAIL JMP helper (`identity_mem == true`).

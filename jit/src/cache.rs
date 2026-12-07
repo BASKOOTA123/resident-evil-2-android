@@ -7,15 +7,15 @@
 
 use crate::arena::{CodeTable, WxArena};
 use crate::cpu::SeNtFn64;
-use crate::lower::{patch_relocs, CompiledCode};
+use crate::lower::{arm_tso_mode, host_arm64_caps, patch_relocs, CompiledCode};
 use crate::memory::HELPER_COUNT;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-const CACHE_MAGIC: &[u8; 8] = b"RE2JIT03";
-const CACHE_VERSION: u32 = 3;
+const CACHE_MAGIC: &[u8; 8] = b"RE2JIT04";
+const CACHE_VERSION: u32 = 4;
 const RECORD_MAGIC: u32 = 0x5245_4331; // "REC1"
 
 pub const FLAG_EH: u32 = 4;
@@ -47,14 +47,16 @@ impl DiskCache {
         } else {
             "other"
         };
-        let path = dir.join(format!("re2jit-v{CACHE_VERSION}-{arch}-{pe_sha16}.bin"));
+        let caps = host_arm64_caps();
+        let tso = arm_tso_mode();
+        let path = dir.join(format!("re2jit-v{CACHE_VERSION}-{arch}-c{caps}-t{tso}-{pe_sha16}.bin"));
         // Remove stale older-version cache files so upgrades don't leave hundreds of MB behind.
         if let Ok(entries) = fs::read_dir(&dir) {
-            let keep = path.file_name().map(|s| s.to_os_string());
+            let cur_prefix = format!("re2jit-v{CACHE_VERSION}-");
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 if let Some(s) = name.to_str() {
-                    if s.starts_with("re2jit-v") && s.ends_with(".bin") && Some(&name) != keep.as_ref() {
+                    if s.starts_with("re2jit-v") && s.ends_with(".bin") && !s.starts_with(&cur_prefix) {
                         let _ = fs::remove_file(entry.path());
                     }
                 }

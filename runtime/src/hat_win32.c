@@ -213,7 +213,6 @@ static const w64_export_t hat_win32_exports[] = {
     { "KERNEL32.dll", "FreeConsole", ret1_ },
     /* USER32 */
     { "USER32.dll", "EnumDisplayDevicesW", EnumDisplayDevicesW_ },
-    { "USER32.dll", "PostThreadMessageW", ret1_ },
     { "USER32.dll", "GetCapture", ret0_ },
     { "USER32.dll", "SetActiveWindow", ret0_ },
     { "USER32.dll", "AdjustWindowRect", AdjustWindowRect_ },

@@ -32,11 +32,12 @@ void w64_user32_set_screen(int w, int h) { screen_init(); g_sw = w; g_sh = h; }
 typedef struct { uint16_t atom; char name[128]; uint64_t wndproc; int extra; } wclass_t;
 typedef struct {
     int used; uint64_t hwnd; wclass_t *cls; uint64_t wndproc, user, id, parent;
-    uint32_t style, exstyle; int x, y, w, h, visible, shown_once;
+    uint32_t style, exstyle, owner_tid; int x, y, w, h, visible, shown_once;
     uint8_t extra[256];
 } wnd_t;
 static wclass_t g_cls[64]; static int g_ncls;
 static wnd_t g_wnd[64];
+static uint32_t g_ui_tid;
 static pthread_mutex_t g_wmu2 = PTHREAD_MUTEX_INITIALIZER;
 #define HWND_BASE 0x10010ull
 #define HMONITOR_1 0x10001ull
@@ -109,6 +110,8 @@ static void CreateWindowExW_(CPU *c)
     memset(wn, 0, sizeof *wn);
     wn->used = 1; wn->hwnd = HWND_BASE + 16 * (uint64_t)i; wn->cls = cls;
     wn->wndproc = cls ? cls->wndproc : 0; wn->style = style; wn->exstyle = exs;
+    wn->owner_tid = (uint32_t)w64_thread_id();
+    if (!parent && !g_ui_tid) g_ui_tid = wn->owner_tid;
     wn->parent = parent; wn->id = menu;
     if (x == (int)0x80000000) x = 0;
     if (y == (int)0x80000000) y = 0;
@@ -281,21 +284,36 @@ static void EnumWindows_(CPU *c)
 }
 
 /* ------------------------------------------------------------------ messages */
+#define Q_CAP 4096
 static int g_mx, g_my;
-typedef struct { uint64_t hwnd; uint32_t msg; uint64_t wp, lp; uint32_t time; int32_t mx, my; } qmsg_t;
-static qmsg_t g_q[1024]; static int g_qh, g_qn;
+typedef struct { uint32_t target_tid; uint64_t hwnd; uint32_t msg; uint64_t wp, lp; uint32_t time; int32_t mx, my; } qmsg_t;
+static qmsg_t g_q[Q_CAP]; static int g_qh, g_qn;
 static pthread_mutex_t g_qmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_qcv = PTHREAD_COND_INITIALIZER;
 static int g_quit = -1;
+static uint32_t g_quit_tid;
 typedef struct { uint64_t hwnd, id, proc; uint32_t ms; uint64_t next_ns; int used; } wtimer_t;
 static wtimer_t g_timers[32];
 
 static uint32_t now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000); }
-static void q_post(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp)
+static void q_post_tid(uint32_t tid, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp)
 {
+    if (!tid && hwnd) {
+        wnd_t *w = wnd(hwnd);
+        tid = w && w->owner_tid ? w->owner_tid : g_ui_tid;
+    }
     pthread_mutex_lock(&g_qmu);
-    if (g_qn < 1024) { g_q[(g_qh + g_qn) % 1024] = (qmsg_t){ hwnd, msg, wp, lp, now_ms(), g_mx, g_my }; g_qn++; }
+    if (g_qn < Q_CAP) {
+        g_q[(g_qh + g_qn) % Q_CAP] = (qmsg_t){ tid, hwnd, msg, wp, lp, now_ms(), g_mx, g_my };
+        g_qn++;
+        pthread_cond_broadcast(&g_qcv);
+    } else {
+        static int warned;
+        if (!warned) { warned = 1; w64_log("[user32] message queue full (%d), dropping msg %#x tid %u", Q_CAP, msg, tid); }
+    }
     pthread_mutex_unlock(&g_qmu);
 }
+static void q_post(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) { q_post_tid(0, hwnd, msg, wp, lp); }
 /* Host input (SDL / Android touch) -> messages for the main window.
  * Unity 6's New Input System (Win32MouseAndKeyboard) uses WM_POINTER* (EnableMouseInPointer)
  * for mouse buttons & cursor position, while legacy InputManager uses WM_LBUTTON* / WM_MOUSEMOVE.
@@ -337,8 +355,13 @@ void w64_user32_post_input(uint32_t msg, uint64_t wp, uint64_t lp)
 }
 void (*w64_user32_pump)(void);                            /* set by the host front end */
 
-static int q_take(qmsg_t *m, uint64_t hwnd, uint32_t lo, uint32_t hi, int remove)
+static int is_ui_thread(uint32_t my_tid)
 {
+    return g_ui_tid == 0 || my_tid == g_ui_tid;
+}
+static void pump_ui_if_owner(uint32_t my_tid)
+{
+    if (!is_ui_thread(my_tid)) return;
     if (w64_user32_pump) w64_user32_pump();
     uint64_t now = w64_now_ns();
     for (int i = 0; i < 32; i++)
@@ -346,22 +369,52 @@ static int q_take(qmsg_t *m, uint64_t hwnd, uint32_t lo, uint32_t hi, int remove
             g_timers[i].next_ns = now + (uint64_t)g_timers[i].ms * 1000000ull;
             q_post(g_timers[i].hwnd, 0x0113 /* WM_TIMER */, g_timers[i].id, g_timers[i].proc);
         }
-    pthread_mutex_lock(&g_qmu);
+}
+static int q_matches_tid(const qmsg_t *q, uint32_t my_tid)
+{
+    if (q->target_tid) return q->target_tid == my_tid;
+    return is_ui_thread(my_tid);
+}
+static int q_take_locked(qmsg_t *m, uint32_t my_tid, uint64_t hwnd, uint32_t lo, uint32_t hi, int remove)
+{
     for (int k = 0; k < g_qn; k++) {
-        qmsg_t *q = &g_q[(g_qh + k) % 1024];
-        if (hwnd && hwnd != (uint64_t)-1 && q->hwnd != hwnd) continue;
+        qmsg_t *q = &g_q[(g_qh + k) % Q_CAP];
+        if (!q_matches_tid(q, my_tid)) continue;
+        if (hwnd == (uint64_t)-1) { if (q->hwnd != 0) continue; }
+        else if (hwnd && q->hwnd != hwnd) continue;
         if ((lo || hi) && (q->msg < lo || q->msg > hi)) continue;
         *m = *q;
         if (remove) {
-            for (int j = k; j > 0; j--) g_q[(g_qh + j) % 1024] = g_q[(g_qh + j - 1) % 1024];
-            g_qh = (g_qh + 1) % 1024; g_qn--;
+            for (int j = k; j > 0; j--) g_q[(g_qh + j) % Q_CAP] = g_q[(g_qh + j - 1) % Q_CAP];
+            g_qh = (g_qh + 1) % Q_CAP; g_qn--;
         }
-        pthread_mutex_unlock(&g_qmu);
         return 1;
     }
-    pthread_mutex_unlock(&g_qmu);
-    if (g_quit >= 0) { *m = (qmsg_t){ 0, 0x0012 /* WM_QUIT */, (uint64_t)g_quit, 0, now_ms(), g_mx, g_my }; if (remove) g_quit = -1; return 1; }
+    if (g_quit >= 0 && (g_quit_tid == 0 || g_quit_tid == my_tid)) {
+        *m = (qmsg_t){ my_tid, 0, 0x0012 /* WM_QUIT */, (uint64_t)g_quit, 0, now_ms(), g_mx, g_my };
+        if (remove) g_quit = -1;
+        return 1;
+    }
     return 0;
+}
+static int q_has_for(uint32_t my_tid)
+{
+    pthread_mutex_lock(&g_qmu);
+    if (g_quit >= 0 && (g_quit_tid == 0 || g_quit_tid == my_tid)) { pthread_mutex_unlock(&g_qmu); return 1; }
+    for (int k = 0; k < g_qn; k++) {
+        if (q_matches_tid(&g_q[(g_qh + k) % Q_CAP], my_tid)) { pthread_mutex_unlock(&g_qmu); return 1; }
+    }
+    pthread_mutex_unlock(&g_qmu);
+    return 0;
+}
+static int q_take(qmsg_t *m, uint64_t hwnd, uint32_t lo, uint32_t hi, int remove)
+{
+    uint32_t my_tid = (uint32_t)w64_thread_id();
+    pump_ui_if_owner(my_tid);
+    pthread_mutex_lock(&g_qmu);
+    int ok = q_take_locked(m, my_tid, hwnd, lo, hi, remove);
+    pthread_mutex_unlock(&g_qmu);
+    return ok;
 }
 /* MSG: hwnd 0, message 8, wParam 16, lParam 24, time 32, pt 36 */
 static void put_msg(uint64_t p, const qmsg_t *m)
@@ -380,7 +433,24 @@ static void PeekMessageW_(CPU *c)
 static void GetMessageW_(CPU *c)
 {
     qmsg_t m;
-    while (!q_take(&m, A(1), AU(2), AU(3), 1)) usleep(2000);
+    uint32_t my_tid = (uint32_t)w64_thread_id();
+    uint64_t hwnd = A(1);
+    uint32_t lo = AU(2), hi = AU(3);
+    for (;;) {
+        pump_ui_if_owner(my_tid);
+        pthread_mutex_lock(&g_qmu);
+        if (q_take_locked(&m, my_tid, hwnd, lo, hi, 1)) {
+            pthread_mutex_unlock(&g_qmu);
+            break;
+        }
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        long wait_ms = is_ui_thread(my_tid) ? 5 : 100;
+        ts.tv_nsec += wait_ms * 1000000L;
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += ts.tv_nsec / 1000000000L; ts.tv_nsec %= 1000000000L; }
+        pthread_cond_timedwait(&g_qcv, &g_qmu, &ts);
+        pthread_mutex_unlock(&g_qmu);
+    }
     put_msg(A(0), &m);
     RET(m.msg != 0x0012);
 }
@@ -399,35 +469,50 @@ static void DispatchMessageW_(CPU *c)
 static void SendMessageW_(CPU *c) { RET(call_proc(c, wnd(A(0)), AU(1), A(2), A(3))); }
 static void SendMessageTimeoutA_(CPU *c) { uint64_t r = call_proc(c, wnd(A(0)), AU(1), A(2), A(3)); if (w64_arg(c, 6)) wr64(w64_arg(c, 6), r); RET(1); }
 static void PostMessageW_(CPU *c) { q_post(A(0), AU(1), A(2), A(3)); RET(1); }
-static void PostQuitMessage_(CPU *c) { w64_log("[user32] PostQuitMessage(%d)", AI(0)); w64_backtrace(c); g_quit = AI(0); RETV(); }
+static void PostThreadMessageW_(CPU *c)
+{
+    uint32_t tid = AU(0), msg = AU(1);
+    if (!tid) RET(0);
+    q_post_tid(tid, 0, msg, A(2), A(3));
+    RET(1);
+}
+static void PostQuitMessage_(CPU *c)
+{
+    w64_log("[user32] PostQuitMessage(%d)", AI(0));
+    w64_backtrace(c);
+    pthread_mutex_lock(&g_qmu);
+    g_quit = AI(0);
+    g_quit_tid = (uint32_t)w64_thread_id();
+    pthread_cond_broadcast(&g_qcv);
+    pthread_mutex_unlock(&g_qmu);
+    RETV();
+}
 static void MsgWaitForMultipleObjects_(CPU *c)       /* (n, handles, waitAll, ms, wakeMask) */
 {
-    uint32_t n = AU(0), ms = AU(3);
+    uint32_t n = AU(0), ms = AU(3), my_tid = (uint32_t)w64_thread_id();
     uint64_t hs[64];
     for (uint32_t i = 0; i < n && i < 64; i++) hs[i] = rd64(A(1) + 8 * i);
     uint64_t t0 = w64_now_ns();
     for (;;) {
-        pthread_mutex_lock(&g_qmu); int have = g_qn > 0 || g_quit >= 0; pthread_mutex_unlock(&g_qmu);
-        if (have) RET(n);                                 /* WAIT_OBJECT_0 + n: input available */
+        if (q_has_for(my_tid)) RET(n);                    /* WAIT_OBJECT_0 + n: input available */
         if (n) { uint32_t r = w64_wait_objs((int)n, hs, AI(2), 2); if (r != 258) RET(r); }
         else usleep(2000);
         if (ms != 0xFFFFFFFFu && w64_now_ns() - t0 >= (uint64_t)ms * 1000000ull) RET(258);   /* WAIT_TIMEOUT */
-        if (w64_user32_pump) w64_user32_pump();
+        pump_ui_if_owner(my_tid);
     }
 }
 static void MsgWaitForMultipleObjectsEx_(CPU *c)     /* (n, handles, ms, wakeMask, flags) */
 {
-    uint32_t n = AU(0), ms = AU(2), flags = AU(4);
+    uint32_t n = AU(0), ms = AU(2), flags = AU(4), my_tid = (uint32_t)w64_thread_id();
     uint64_t hs[64];
     for (uint32_t i = 0; i < n && i < 64; i++) hs[i] = rd64(A(1) + 8 * i);
     uint64_t t0 = w64_now_ns();
     for (;;) {
-        pthread_mutex_lock(&g_qmu); int have = g_qn > 0 || g_quit >= 0; pthread_mutex_unlock(&g_qmu);
-        if (have) RET(n);
+        if (q_has_for(my_tid)) RET(n);
         if (n) { uint32_t r = w64_wait_objs((int)n, hs, (flags & 1) != 0, 2); if (r != 258) RET(r); }
         else usleep(2000);
         if (ms != 0xFFFFFFFFu && w64_now_ns() - t0 >= (uint64_t)ms * 1000000ull) RET(258);
-        if (w64_user32_pump) w64_user32_pump();
+        pump_ui_if_owner(my_tid);
     }
 }
 static void EnumDisplayDevicesW_(CPU *c)
@@ -1005,7 +1090,7 @@ static const w64_export_t user32_exports[] = {
     { "USER32.dll", "SetCapture", SetCapture_ }, { "USER32.dll", "ReleaseCapture", ReleaseCapture_ },
     { "USER32.dll", "EnumWindows", EnumWindows_ },
     { "USER32.dll", "PeekMessageW", PeekMessageW_ }, { "USER32.dll", "PeekMessageA", PeekMessageW_ },
-    { "USER32.dll", "GetMessageW", GetMessageW_ }, { "USER32.dll", "TranslateMessage", TranslateMessage_ },
+    { "USER32.dll", "GetMessageW", GetMessageW_ }, { "USER32.dll", "GetMessageA", GetMessageW_ }, { "USER32.dll", "TranslateMessage", TranslateMessage_ },
     { "USER32.dll", "DispatchMessageW", DispatchMessageW_ }, { "USER32.dll", "DispatchMessageA", DispatchMessageW_ }, { "USER32.dll", "SendMessageW", SendMessageW_ }, { "USER32.dll", "SendMessageA", SendMessageW_ },
     { "USER32.dll", "SendMessageTimeoutA", SendMessageTimeoutA_ }, { "USER32.dll", "PostMessageW", PostMessageW_ }, { "USER32.dll", "PostMessageA", PostMessageW_ },
     { "USER32.dll", "PostQuitMessage", PostQuitMessage_ }, { "USER32.dll", "MsgWaitForMultipleObjects", MsgWaitForMultipleObjects_ }, { "USER32.dll", "MsgWaitForMultipleObjectsEx", MsgWaitForMultipleObjectsEx_ },
@@ -1025,7 +1110,7 @@ static const w64_export_t user32_exports[] = {
     { "USER32.dll", "GetDlgItem", ret0 }, { "USER32.dll", "GetDlgItemTextW", ret0 }, { "USER32.dll", "DrawTextW", ret0 },
     { "USER32.dll", "SetWindowsHookExW", ret0 }, { "USER32.dll", "UnhookWindowsHookEx", ret1 }, { "USER32.dll", "CallNextHookEx", ret0 },
     { "USER32.dll", "FindWindowA", ret0 }, { "USER32.dll", "FindWindowExA", ret0 },
-    { "USER32.dll", "PostThreadMessageW", ret1 }, { "USER32.dll", "keybd_event", ret0 },
+    { "USER32.dll", "PostThreadMessageW", PostThreadMessageW_ }, { "USER32.dll", "PostThreadMessageA", PostThreadMessageW_ }, { "USER32.dll", "keybd_event", ret0 },
     { "USER32.dll", "MessageBoxW", MessageBoxW_ }, { "USER32.dll", "wsprintfW", wsprintfW_ },
     { "USER32.dll", "LoadCursorW", LoadIconOrCursor_ }, { "USER32.dll", "GetRawInputDeviceInfoA", GetRawInputDeviceInfoA_ },
     { "USER32.dll", "GetDisplayConfigBufferSizes", GetDisplayConfigBufferSizes_ }, { "USER32.dll", "QueryDisplayConfig", QueryDisplayConfig_ },

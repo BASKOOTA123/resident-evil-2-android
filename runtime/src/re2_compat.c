@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <wctype.h>
 
 extern void w64_shutdown(int code);
@@ -758,6 +759,110 @@ static void mf_CreateDXGIDeviceManager_(CPU *c)
 static void dinput8_Create_(CPU *c) { if (A(3)) wr64(A(3), 0); RET(0x80004001u); }
 
 #define R(dll, fn, impl) { dll, fn, impl }
+/* ---- SETUPAPI + GDI32 D3DKMT (RE Engine VRAM budget detection on DX11) ----
+ * RE Engine enumerates display adapters via SetupDiGetClassDevsW(GUID_DISPLAY_DEVICE_ARRIVAL),
+ * opens the adapter with D3DKMTOpenAdapterFromDeviceName, and queries segment CommitLimit
+ * via D3DKMTQueryStatistics(Type=0 ADAPTER, Type=3 SEGMENT). Returning the device's real
+ * safe UMA VRAM budget (50% of physical RAM, clamped to 2..8 GiB) fixes the "0.00 GB" red
+ * VRAM warning in Options -> Graphics and unlocks Medium/High texture streaming cleanly. */
+#define FAKE_DISPLAY_DEVINFO 0x53455401ull
+static const uint8_t kGuidDisplayArrival[16] = {
+    0x80, 0x51, 0xa0, 0x1c, 0x99, 0xa6, 0x0a, 0x45,
+    0x9a, 0x0c, 0xde, 0x4f, 0xbe, 0x3d, 0xdd, 0x89
+};
+static uint64_t re2_vram_budget_bytes(void)
+{
+    long pages = sysconf(_SC_PHYS_PAGES), ps = sysconf(_SC_PAGESIZE);
+    uint64_t ram = (pages > 0 && ps > 0) ? (uint64_t)pages * (uint64_t)ps : (8ull << 30);
+    uint64_t vram = ram / 2;
+    if (vram < (2ull << 30)) vram = 2ull << 30;
+    if (vram > (8ull << 30)) vram = 8ull << 30;
+    return vram;
+}
+static void setupdi_GetClassDevsW_(CPU *c)
+{
+    const void *guid = AP(0);
+    if (guid && memcmp(guid, kGuidDisplayArrival, 16) == 0) RET(FAKE_DISPLAY_DEVINFO);
+    RET(0);
+}
+static void setupdi_EnumDeviceInterfaces_(CPU *c)
+{
+    /* (hDevInfo, pDevInfoData, pInterfaceClassGuid, memberIndex, pInterfaceData) */
+    if (A(0) != FAKE_DISPLAY_DEVINFO || AU(3) != 0) RET(0);
+    uint8_t *out = (uint8_t *)AP(4);
+    if (out) {
+        memcpy(out + 4, kGuidDisplayArrival, 16);
+        wr32((uint64_t)(uintptr_t)(out + 20), 1); /* SPINT_ACTIVE */
+    }
+    RET(1);
+}
+static void setupdi_GetDeviceInterfaceDetailW_(CPU *c)
+{
+    /* (hDevInfo, pIfData, pDetail, detailSize, pReqSize, pDevInfoData) */
+    if (A(0) != FAKE_DISPLAY_DEVINFO) RET(0);
+    static const uint16_t kDevPath[] = { '\\','\\','?','\\','D','I','S','P','L','A','Y','1',0 };
+    uint32_t need = 4u + (uint32_t)sizeof(kDevPath);
+    if (A(4)) wr32(A(4), need);
+    uint64_t devinfo = w64_arg(c, 5);
+    if (devinfo) {
+        memcpy((uint8_t *)(uintptr_t)devinfo + 4, kGuidDisplayArrival, 16);
+        wr32(devinfo + 20, 1); /* DevInst */
+    }
+    if (!A(2) || AU(3) < need) RET(0);
+    memcpy((uint8_t *)AP(2) + 4, kDevPath, sizeof(kDevPath));
+    RET(1);
+}
+static void setupdi_GetDeviceRegistryPropertyW_(CPU *c)
+{
+    /* (hDevInfo, pDevInfoData, prop, pRegDataType, pBuf, bufSize, pReqSize) */
+    if (A(0) != FAKE_DISPLAY_DEVINFO) RET(0);
+    static const uint16_t kDesc[] = { 'A','n','d','r','o','i','d',' ','V','u','l','k','a','n',' ','G','P','U',0 };
+    uint32_t need = (uint32_t)sizeof(kDesc);
+    if (A(3)) wr32(A(3), 1); /* REG_SZ */
+    if (w64_arg(c, 6)) wr32(w64_arg(c, 6), need);
+    if (!A(4) || AU(5) < need) RET(0);
+    memcpy(AP(4), kDesc, sizeof(kDesc));
+    RET(1);
+}
+static void d3dkmt_OpenAdapterFromDeviceName_(CPU *c)
+{
+    /* D3DKMT_OPENADAPTERFROMDEVICENAME: +0 pDeviceName, +8 hAdapter, +12 AdapterLuid(8) */
+    uint64_t p = A(0);
+    if (!p) RET(0xC000000Du);
+    wr32(p + 8, 1);     /* hAdapter */
+    wr64(p + 12, 0);    /* AdapterLuid matching DXVK native LUID {0,0} */
+    RET(0);             /* STATUS_SUCCESS */
+}
+static void d3dkmt_QueryStatistics_(CPU *c)
+{
+    /* D3DKMT_QUERYSTATISTICS (Win64): +0 Type, +4 AdapterLuid(8), +16 hProcess(8), +24 QueryResult */
+    uint64_t p = A(0);
+    if (!p) RET(0xC000000Du);
+    uint32_t type = rd32(p);
+    if (type == 0) {
+        /* D3DKMT_QUERYSTATISTICS_ADAPTER: +0x18 NbSegments, +0x1c NodeCount */
+        wr32(p + 0x18, 1);
+        wr32(p + 0x1c, 1);
+        RET(0);
+    }
+    if (type == 3) {
+        /* D3DKMT_QUERYSTATISTICS_SEGMENT: +0x18 CommitLimit (u64), +0x40 Aperture (u32, 0 = dedicated VRAM) */
+        uint64_t vram = re2_vram_budget_bytes();
+        wr64(p + 0x18, vram);
+        wr64(p + 0x20, 0); /* BytesCommitted */
+        wr64(p + 0x28, 0); /* BytesResident */
+        wr32(p + 0x38, 0); /* Win7 Aperture offset */
+        wr32(p + 0x40, 0); /* Win8+ Aperture = 0 (dedicated local VRAM) */
+        static int logged = 0;
+        if (!logged) {
+            logged = 1;
+            w64_log("[d3dkmt] reporting dedicated VRAM budget: %llu MiB", (unsigned long long)(vram >> 20));
+        }
+        RET(0);
+    }
+    RET(0);
+}
+
 static const w64_export_t re2_compat_exports[] = {
     /* CONCRT140.dll */
     R("CONCRT140.dll", "??0_Concurrent_queue_base_v4@details@Concurrency@@IEAA@_K@Z", concrt_cq_ctor_),
@@ -822,11 +927,11 @@ static const w64_export_t re2_compat_exports[] = {
     R("KERNEL32.dll", "FatalAppExitW", k32_FatalAppExitW_),
 
     /* SETUPAPI & HID */
-    R("SETUPAPI.dll", "SetupDiGetClassDevsW", ret_zero_),
-    R("SETUPAPI.dll", "SetupDiEnumDeviceInterfaces", ret_zero_),
-    R("SETUPAPI.dll", "SetupDiGetDeviceInterfaceDetailW", ret_zero_),
+    R("SETUPAPI.dll", "SetupDiGetClassDevsW", setupdi_GetClassDevsW_),
+    R("SETUPAPI.dll", "SetupDiEnumDeviceInterfaces", setupdi_EnumDeviceInterfaces_),
+    R("SETUPAPI.dll", "SetupDiGetDeviceInterfaceDetailW", setupdi_GetDeviceInterfaceDetailW_),
     R("SETUPAPI.dll", "SetupDiEnumDeviceInfo", ret_zero_),
-    R("SETUPAPI.dll", "SetupDiGetDeviceRegistryPropertyW", ret_zero_),
+    R("SETUPAPI.dll", "SetupDiGetDeviceRegistryPropertyW", setupdi_GetDeviceRegistryPropertyW_),
     R("SETUPAPI.dll", "SetupDiGetDeviceInstanceIdW", ret_zero_),
     R("SETUPAPI.dll", "SetupDiDestroyDeviceInfoList", ret_one_),
     R("HID.DLL", "HidD_GetHidGuid", hid_GetHidGuid_),
@@ -836,9 +941,9 @@ static const w64_export_t re2_compat_exports[] = {
     R("HID.DLL", "HidP_GetCaps", ret_zero_),
 
     /* GDI32 D3DKMT */
-    R("GDI32.dll", "D3DKMTOpenAdapterFromDeviceName", ret_nt_notimpl_),
+    R("GDI32.dll", "D3DKMTOpenAdapterFromDeviceName", d3dkmt_OpenAdapterFromDeviceName_),
     R("GDI32.dll", "D3DKMTCloseAdapter", ret_zero_),
-    R("GDI32.dll", "D3DKMTQueryStatistics", ret_nt_notimpl_),
+    R("GDI32.dll", "D3DKMTQueryStatistics", d3dkmt_QueryStatistics_),
 
     /* amd_ags_x64.dll */
     R("amd_ags_x64.dll", "agsInitialize", ags_Initialize_),

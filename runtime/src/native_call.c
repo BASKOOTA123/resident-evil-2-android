@@ -100,6 +100,39 @@ typedef uint64_t (*ncall8_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, u
 typedef uint64_t (*ncall_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
                             uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
+/* Zero-copy fast path for hot DXVK COM calls directly on SeCpu.r[16] (NK_REG4 / NK_REG8),
+ * avoiding 768-byte SeCpu<->CPU + XMM copy on thousands of per-frame D3D11 calls. */
+int w64_native_call_fast_r(uint64_t *r, uint64_t fn)
+{
+    if (__builtin_expect(!g_code_hi || fn < g_code_lo || fn >= g_code_hi, 0))
+        return 0;
+    uint32_t ci = (uint32_t)((fn >> 4) ^ (fn >> 10)) & 63u;
+    int kind = 0;
+    if (__builtin_expect(t_kcache[ci].fn == fn, 1)) {
+        kind = t_kcache[ci].kind;
+    } else {
+        uint32_t h = (uint32_t)((fn * 0x9E3779B97F4A7C15ull) >> (64 - KBITS));
+        for (uint32_t k = 0; k < (1u << KBITS); k++, h = (h + 1) & ((1u << KBITS) - 1)) {
+            uint64_t key = __atomic_load_n(&g_kinds[h].key, __ATOMIC_ACQUIRE);
+            if (key == fn) { kind = g_kinds[h].kind; t_kcache[ci].fn = fn; t_kcache[ci].kind = kind; break; }
+            if (!key) return 0; /* first call of this method: classify on full path */
+        }
+    }
+    if (__builtin_expect(kind == NK_REG4, 1)) {
+        r[0] = ((ncall4_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9]);
+        r[4] += 8;
+        return 1;
+    }
+    if (__builtin_expect(kind == NK_REG8, 0)) {
+        uint64_t sp = r[4];
+        r[0] = ((ncall8_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9],
+                                         rd64(sp + 0x28), rd64(sp + 0x30), rd64(sp + 0x38), rd64(sp + 0x40));
+        r[4] += 8;
+        return 1;
+    }
+    return 0;
+}
+
 void w64_native_call(CPU *c, uint64_t fn)
 {
     int kind = kind_of(c, fn);
