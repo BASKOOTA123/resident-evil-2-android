@@ -166,10 +166,21 @@ public class Launcher extends Activity {
         return getString(R.string.drv_auto);
     }
 
+    private boolean isLowRamDevice() {
+        android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
+        if (am == null) return false;
+        android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
+        am.getMemoryInfo(mi);
+        return mi.totalMem > 0L && mi.totalMem <= (9L << 30);
+    }
+
+    private String defaultPreset() { return isLowRamDevice() ? "low" : "balanced"; }
+    private int defaultFps() { return isLowRamDevice() ? 30 : 60; }
+
     private void updateSettingButtons() {
         SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
 
-        String preset = p.getString(PREF_PRESET, "balanced");
+        String preset = p.getString(PREF_PRESET, defaultPreset());
         int pStr = R.string.preset_low;
         if ("balanced".equals(preset)) pStr = R.string.preset_balanced;
         else if ("high".equals(preset)) pStr = R.string.preset_high;
@@ -182,7 +193,7 @@ public class Launcher extends Activity {
         else if ("native".equals(res)) resStr = R.string.res_native;
         resBtn.setText(getString(R.string.setting_res, getString(resStr)));
 
-        int fps = p.getInt(PREF_FPS, 60);
+        int fps = p.getInt(PREF_FPS, defaultFps());
         fpsBtn.setText(getString(R.string.setting_fps, getString(fps == 30 ? R.string.fps_30 : R.string.fps_60)));
 
         String touch = p.getString(PREF_TOUCH, "auto");
@@ -247,8 +258,8 @@ public class Launcher extends Activity {
         sb.append("Device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
           .append(" (Android ").append(Build.VERSION.RELEASE).append(" / API ").append(Build.VERSION.SDK_INT).append(")\n");
         sb.append("Launcher Settings: res=").append(p.getString(PREF_RES, "720"))
-          .append(" preset=").append(p.getString(PREF_PRESET, "balanced"))
-          .append(" fps=").append(p.getInt(PREF_FPS, 60))
+          .append(" preset=").append(p.getString(PREF_PRESET, defaultPreset()))
+          .append(" fps=").append(p.getInt(PREF_FPS, defaultFps()))
           .append(" driver=").append(p.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto"))
           .append(" touch=").append(p.getString(PREF_TOUCH, "auto")).append('\n');
         VulkanDriverManager.CustomDriver cd = VulkanDriverManager.findSelected(this, p);
@@ -370,7 +381,7 @@ public class Launcher extends Activity {
         presetBtn = new Button(this);
         presetBtn.setOnClickListener(v -> {
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-            String cur = p.getString(PREF_PRESET, "balanced");
+            String cur = p.getString(PREF_PRESET, defaultPreset());
             String next = "low".equals(cur) ? "balanced" : "balanced".equals(cur) ? "high" : "low";
             p.edit().putString(PREF_PRESET, next).apply();
             updateSettingButtons();
@@ -386,7 +397,7 @@ public class Launcher extends Activity {
         fpsBtn = new Button(this);
         fpsBtn.setOnClickListener(v -> {
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-            int next = p.getInt(PREF_FPS, 60) == 60 ? 30 : 60;
+            int next = p.getInt(PREF_FPS, defaultFps()) == 60 ? 30 : 60;
             p.edit().putInt(PREF_FPS, next).apply();
             updateSettingButtons();
         });
@@ -556,8 +567,8 @@ public class Launcher extends Activity {
         i.putExtra("user_dir", userDir(this).getAbsolutePath());
         i.putExtra("save_dir", saveDir(this).getAbsolutePath());
         i.putExtra("res_mode", p.getString(PREF_RES, "720"));
-        i.putExtra("gfx_preset", p.getString(PREF_PRESET, "balanced"));
-        i.putExtra("fps_cap", p.getInt(PREF_FPS, 60));
+        i.putExtra("gfx_preset", p.getString(PREF_PRESET, defaultPreset()));
+        i.putExtra("fps_cap", p.getInt(PREF_FPS, defaultFps()));
         i.putExtra("touch_mode", p.getString(PREF_TOUCH, "auto"));
         VulkanDriverManager.CustomDriver cd = VulkanDriverManager.findSelected(this, p);
         if (cd != null) {
