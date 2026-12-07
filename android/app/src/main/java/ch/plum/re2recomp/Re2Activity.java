@@ -118,6 +118,9 @@ public class Re2Activity extends SDLActivity {
         File vkTmp = new File(getCacheDir(), "adrenotools");
         vkTmp.mkdirs();
         nativeSetenv("RE2_VK_TEMP_DIR", vkTmp.getAbsolutePath());
+        File mesaCache = new File(getCacheDir(), "mesa_cache");
+        mesaCache.mkdirs();
+        nativeSetenv("RE2_MESA_CACHE_DIR", mesaCache.getAbsolutePath());
         String vkMode = (in != null && in.hasExtra("vk_driver")) ? in.getStringExtra("vk_driver") : null;
         if ("custom".equals(vkMode)) {
             nativeSetenv("RE2_VK_DRIVER", "custom");
@@ -141,12 +144,12 @@ public class Re2Activity extends SDLActivity {
         /* Internal render resolution scaling (preserving exact device aspect ratio) */
         String resMode = (in != null && in.hasExtra("res_mode")) ? in.getStringExtra("res_mode") : prefs.getString(Launcher.PREF_RES, "720");
         if (!"native".equals(resMode)) {
-            int maxW = "540".equals(resMode) ? 960 : "900".equals(resMode) ? 1600 : 1280;
+            int maxW = "540".equals(resMode) ? 960 : "900".equals(resMode) ? 1600 : "1080".equals(resMode) ? 1920 : 1280;
             DisplayMetrics dm = new DisplayMetrics();
             getWindowManager().getDefaultDisplay().getRealMetrics(dm);
             int w = Math.max(dm.widthPixels, dm.heightPixels), h = Math.min(dm.widthPixels, dm.heightPixels);
             if (w > maxW) {
-                int sw = maxW, sh = Math.round((float) h * maxW / w / 16f) * 16;
+                int sw = maxW, sh = Math.round((float) h * maxW / w / 4f) * 4;
                 Log.i("RE2Recomp", "render surface " + sw + "x" + sh + " (display " + w + "x" + h + ")");
                 mSurface.setLayoutParams(new RelativeLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
                 mSurface.getHolder().setFixedSize(sw, sh);

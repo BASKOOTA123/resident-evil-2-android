@@ -174,8 +174,17 @@ public class Launcher extends Activity {
         return mi.totalMem > 0L && mi.totalMem <= (9L << 30);
     }
 
-    private String defaultPreset() { return isLowRamDevice() ? "low" : "balanced"; }
+    private String defaultPreset() { return "balanced"; }
     private int defaultFps() { return isLowRamDevice() ? 30 : 60; }
+    private String defaultRes() {
+        if (!isLowRamDevice()) return "720";
+        android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+        getWindowManager().getDefaultDisplay().getRealMetrics(dm);
+        int maxDim = Math.max(dm.widthPixels, dm.heightPixels);
+        if (maxDim >= 2400) return "1080";
+        if (maxDim >= 1600) return "900";
+        return "720";
+    }
 
     private void updateSettingButtons() {
         SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
@@ -186,10 +195,11 @@ public class Launcher extends Activity {
         else if ("high".equals(preset)) pStr = R.string.preset_high;
         presetBtn.setText(getString(R.string.setting_preset, getString(pStr)));
 
-        String res = p.getString(PREF_RES, "720");
+        String res = p.getString(PREF_RES, defaultRes());
         int resStr = R.string.res_720p;
         if ("540".equals(res)) resStr = R.string.res_540p;
         else if ("900".equals(res)) resStr = R.string.res_900p;
+        else if ("1080".equals(res)) resStr = R.string.res_1080p;
         else if ("native".equals(res)) resStr = R.string.res_native;
         resBtn.setText(getString(R.string.setting_res, getString(resStr)));
 
@@ -228,6 +238,8 @@ public class Launcher extends Activity {
         File u = userDir(this);
         long bytes = dirSize(jitCacheDir(this))
                 + dirSize(new File(u, "dxvk_cache"))
+                + dirSize(new File(u, "mesa_cache"))
+                + dirSize(new File(getCacheDir(), "mesa_cache"))
                 + dirSize(new File(u, "app_process64.dxvk-cache"))
                 + dirSize(new File(u, "vk_pipeline.cache"));
         String sz = bytes <= 0L
@@ -261,7 +273,7 @@ public class Launcher extends Activity {
             sb.append(" / SoC ").append(Build.SOC_MODEL);
         }
         sb.append(")\n");
-        sb.append("Launcher Settings: res=").append(p.getString(PREF_RES, "720"))
+        sb.append("Launcher Settings: res=").append(p.getString(PREF_RES, defaultRes()))
           .append(" preset=").append(p.getString(PREF_PRESET, defaultPreset()))
           .append(" fps=").append(p.getInt(PREF_FPS, defaultFps()))
           .append(" driver=").append(p.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto"))
@@ -475,8 +487,8 @@ public class Launcher extends Activity {
         resBtn = new Button(this);
         resBtn.setOnClickListener(v -> {
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-            String cur = p.getString(PREF_RES, "720");
-            String next = "720".equals(cur) ? "900" : "900".equals(cur) ? "native" : "native".equals(cur) ? "540" : "720";
+            String cur = p.getString(PREF_RES, defaultRes());
+            String next = "720".equals(cur) ? "900" : "900".equals(cur) ? "1080" : "1080".equals(cur) ? "native" : "native".equals(cur) ? "540" : "720";
             p.edit().putString(PREF_RES, next).apply();
             updateSettingButtons();
         });
@@ -536,6 +548,8 @@ public class Launcher extends Activity {
                 File u = userDir(this);
                 deleteRecursive(jitCacheDir(this));
                 deleteRecursive(new File(u, "dxvk_cache"));
+                deleteRecursive(new File(u, "mesa_cache"));
+                deleteRecursive(new File(getCacheDir(), "mesa_cache"));
                 new File(u, "app_process64.dxvk-cache").delete();
                 new File(u, "vk_pipeline.cache").delete();
                 updateJitCacheButton();
@@ -656,7 +670,7 @@ public class Launcher extends Activity {
         i.putExtra("game_dir", gameDir(this).getAbsolutePath());
         i.putExtra("user_dir", userDir(this).getAbsolutePath());
         i.putExtra("save_dir", saveDir(this).getAbsolutePath());
-        i.putExtra("res_mode", p.getString(PREF_RES, "720"));
+        i.putExtra("res_mode", p.getString(PREF_RES, defaultRes()));
         i.putExtra("gfx_preset", p.getString(PREF_PRESET, defaultPreset()));
         i.putExtra("fps_cap", p.getInt(PREF_FPS, defaultFps()));
         i.putExtra("touch_mode", p.getString(PREF_TOUCH, "auto"));
