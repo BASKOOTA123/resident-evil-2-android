@@ -178,15 +178,28 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
     if (!drvDir.empty() && drvDir.back() != '/') drvDir += '/';
     void* h = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM,
         tempDir && *tempDir ? tempDir : nullptr, hooks.c_str(), drvDir.c_str(), drvLib.c_str(), nullptr, nullptr);
+    if (!h && isCustom) {
+        std::string fullPath = drvDir + drvLib;
+        h = dlopen(fullPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+    }
     if (h) {
         void* fn = dlsym(h, "vkGetInstanceProcAddr");
         std::string devName;
         if (fn && probeVulkanDriverHasAdapter(fn, &devName)) {
+            std::string devLower;
+            for (char c : devName) devLower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+            if (!isCustom && devLower.find("turnip") == std::string::npos) {
+                dlclose(h);
+                setSummary("Vulkan driver: System fallback (Turnip hook fell back to '%s', gpu='%s')",
+                    devName.empty() ? drvLib.c_str() : devName.c_str(), detectedGpu.c_str());
+                return;
+            }
             dxvkAndroidSetInstanceProcAddr(fn);
             if (isCustom) {
-                setSummary("Vulkan driver: Custom '%s' (%s/%s)",
+                std::string full = drvDir + drvLib;
+                setSummary("Vulkan driver: Custom '%s' (%s, gpu='%s')",
                     (extName && *extName) ? extName : drvLib.c_str(),
-                    drvDir.c_str(), drvLib.c_str());
+                    full.c_str(), detectedGpu.c_str());
             } else {
                 setSummary("Vulkan driver: Mesa Turnip ('%s', gpu='%s')",
                     devName.empty() ? drvLib.c_str() : devName.c_str(), detectedGpu.c_str());

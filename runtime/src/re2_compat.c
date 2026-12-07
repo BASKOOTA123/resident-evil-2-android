@@ -433,9 +433,328 @@ static void u32_GetWindow_(CPU *c) { RET(0); }
 static void u32_CallWindowProcW_(CPU *c) { RET(0); }
 static void u32_SendInput_(CPU *c) { RET(AU(0)); }
 
-/* ---- MFPlat / MFReadWrite / WINHTTP / CRYPT32 / PROPSYS / IMM32 / DINPUT8 ---- */
-static void mf_Startup_(CPU *c) { RET(0); /* S_OK */ }
+/* ---- MFPlat / MFReadWrite clean-room COM shim (IMFAttributes, IMFMediaType, IMFByteStream, IMFSourceReader, IMFDXGIDeviceManager) ---- */
+typedef struct { uint32_t d1; uint16_t d2, d3; uint8_t d4[8]; } mf_guid_t;
+static const mf_guid_t MF_MT_MAJOR_TYPE_         = { 0x48eba18e, 0xf8c9, 0x4687, { 0xbf,0x11,0x0a,0x74,0xc9,0xf9,0x6a,0x8f } };
+static const mf_guid_t MF_MT_SUBTYPE_            = { 0xf7e34c9a, 0x42e8, 0x4714, { 0xb7,0x4b,0xcb,0x29,0xd7,0x2c,0x35,0xe5 } };
+static const mf_guid_t MF_MT_FRAME_SIZE_         = { 0x1652c33d, 0xd6b2, 0x4012, { 0xb8,0x34,0x72,0x03,0x08,0x49,0xa3,0x7d } };
+static const mf_guid_t MF_MT_FRAME_RATE_         = { 0xc459a2e8, 0x3d2c, 0x4e44, { 0xb1,0x32,0xfe,0xe5,0x15,0x6c,0x7b,0xb0 } };
+static const mf_guid_t MF_MT_PIXEL_ASPECT_RATIO_ = { 0xc6376a1e, 0x8d0a, 0x4027, { 0xbe,0x45,0x6d,0x9a,0x0a,0xd3,0x9b,0xb6 } };
+static const mf_guid_t MF_MT_DEFAULT_STRIDE_     = { 0x644b4e48, 0x1e02, 0x4516, { 0xb0,0xeb,0xc0,0x1c,0xa9,0xd4,0x9a,0xc6 } };
+static const mf_guid_t MF_MT_AUDIO_CHANNELS_     = { 0x37e48bf5, 0x645e, 0x4c5b, { 0x89,0xde,0xad,0xa9,0xe2,0x9b,0x69,0x6a } };
+static const mf_guid_t MF_MT_AUDIO_RATE_         = { 0x5faeeae7, 0x0290, 0x4c31, { 0x9e,0x8a,0xc5,0x34,0xf6,0x8d,0x9d,0xba } };
+static const mf_guid_t MF_MT_AUDIO_BITS_         = { 0xf2deb57f, 0x40fa, 0x4764, { 0xaa,0x33,0xed,0x4f,0x2d,0x1f,0xf6,0x69 } };
+static const mf_guid_t MFMediaType_Video_        = { 0x73646976, 0x0000, 0x0010, { 0x80,0x00,0x00,0xaa,0x00,0x38,0x9b,0x71 } };
+static const mf_guid_t MFMediaType_Audio_        = { 0x73647561, 0x0000, 0x0010, { 0x80,0x00,0x00,0xaa,0x00,0x38,0x9b,0x71 } };
+static const mf_guid_t MFVideoFormat_NV12_       = { 0x3231564e, 0x0000, 0x0010, { 0x80,0x00,0x00,0xaa,0x00,0x38,0x9b,0x71 } };
+static const mf_guid_t MFAudioFormat_PCM_        = { 0x00000001, 0x0000, 0x0010, { 0x80,0x00,0x00,0xaa,0x00,0x38,0x9b,0x71 } };
+
+typedef struct {
+    mf_guid_t key;
+    int kind; /* 1=u32, 2=u64, 3=guid, 4=ptr, 5=dbl */
+    uint64_t val;
+    mf_guid_t gval;
+} mf_attr_kv_t;
+
+typedef struct {
+    uint64_t vtbl;
+    int32_t refs;
+    int kind; /* 0=attr/mediatype, 1=bytestream, 2=sourcereader, 3=dxgimgr */
+    int nkv;
+    mf_attr_kv_t kv[32];
+    uint8_t wfx[24]; /* WAVEFORMATEX for IMFAudioMediaType::GetAudioFormat */
+} mf_obj_t;
+
+static uint64_t g_mf_vt_attr[40];
+static uint64_t g_mf_vt_bs[20];
+static uint64_t g_mf_vt_sr[16];
+static uint64_t g_mf_vt_dxgi[12];
+static pthread_once_t g_mf_once = PTHREAD_ONCE_INIT;
+
+static mf_attr_kv_t *mf_find_kv(mf_obj_t *o, const mf_guid_t *k, int create)
+{
+    if (!o || !k) return NULL;
+    for (int i = 0; i < o->nkv; i++)
+        if (memcmp(&o->kv[i].key, k, 16) == 0) return &o->kv[i];
+    if (!create || o->nkv >= 32) return NULL;
+    mf_attr_kv_t *e = &o->kv[o->nkv++];
+    memset(e, 0, sizeof *e);
+    memcpy(&e->key, k, 16);
+    return e;
+}
+
+static void mf_set_u32_raw(mf_obj_t *o, const mf_guid_t *k, uint32_t v)
+{
+    mf_attr_kv_t *e = mf_find_kv(o, k, 1);
+    if (e) { e->kind = 1; e->val = v; }
+}
+static void mf_set_u64_raw(mf_obj_t *o, const mf_guid_t *k, uint64_t v)
+{
+    mf_attr_kv_t *e = mf_find_kv(o, k, 1);
+    if (e) { e->kind = 2; e->val = v; }
+}
+static void mf_set_guid_raw(mf_obj_t *o, const mf_guid_t *k, const mf_guid_t *v)
+{
+    mf_attr_kv_t *e = mf_find_kv(o, k, 1);
+    if (e && v) { e->kind = 3; memcpy(&e->gval, v, 16); }
+}
+
+static mf_obj_t *mf_new_obj(int kind, uint64_t *vt)
+{
+    mf_obj_t *o = (mf_obj_t *)calloc(1, sizeof(*o));
+    o->vtbl = (uint64_t)(uintptr_t)vt;
+    o->refs = 1;
+    o->kind = kind;
+    /* Standard 48 kHz 16-bit stereo PCM WAVEFORMATEX */
+    uint16_t fmt = 1, ch = 2, align = 4, bits = 16, cb = 0;
+    uint32_t rate = 48000, avg = 48000 * 4;
+    memcpy(o->wfx + 0, &fmt, 2); memcpy(o->wfx + 2, &ch, 2);
+    memcpy(o->wfx + 4, &rate, 4); memcpy(o->wfx + 8, &avg, 4);
+    memcpy(o->wfx + 12, &align, 2); memcpy(o->wfx + 14, &bits, 2);
+    memcpy(o->wfx + 16, &cb, 2);
+    return o;
+}
+
+static mf_obj_t *mf_new_video_type(void)
+{
+    mf_obj_t *o = mf_new_obj(0, g_mf_vt_attr);
+    mf_set_guid_raw(o, &MF_MT_MAJOR_TYPE_, &MFMediaType_Video_);
+    mf_set_guid_raw(o, &MF_MT_SUBTYPE_, &MFVideoFormat_NV12_);
+    mf_set_u64_raw(o, &MF_MT_FRAME_SIZE_, (640ull << 32) | 360ull);
+    mf_set_u64_raw(o, &MF_MT_FRAME_RATE_, (30ull << 32) | 1ull);
+    mf_set_u64_raw(o, &MF_MT_PIXEL_ASPECT_RATIO_, (1ull << 32) | 1ull);
+    mf_set_u32_raw(o, &MF_MT_DEFAULT_STRIDE_, 640u);
+    return o;
+}
+
+static mf_obj_t *mf_new_audio_type(void)
+{
+    mf_obj_t *o = mf_new_obj(0, g_mf_vt_attr);
+    mf_set_guid_raw(o, &MF_MT_MAJOR_TYPE_, &MFMediaType_Audio_);
+    mf_set_guid_raw(o, &MF_MT_SUBTYPE_, &MFAudioFormat_PCM_);
+    mf_set_u32_raw(o, &MF_MT_AUDIO_CHANNELS_, 2u);
+    mf_set_u32_raw(o, &MF_MT_AUDIO_RATE_, 48000u);
+    mf_set_u32_raw(o, &MF_MT_AUDIO_BITS_, 16u);
+    return o;
+}
+
+static void mf_QI_(CPU *c)
+{
+    mf_obj_t *o = (mf_obj_t *)AP(0);
+    if (!o || !A(2)) RET(0x80004003u);
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_RELAXED);
+    wr64(A(2), (uint64_t)(uintptr_t)o);
+    RET(0);
+}
+static void mf_AddRef_(CPU *c)
+{
+    mf_obj_t *o = (mf_obj_t *)AP(0);
+    RET(o ? (uint32_t)__atomic_add_fetch(&o->refs, 1, __ATOMIC_RELAXED) : 0);
+}
+static void mf_Release_(CPU *c)
+{
+    mf_obj_t *o = (mf_obj_t *)AP(0);
+    if (!o) RET(0);
+    int32_t r = __atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+    if (r <= 0) { free(o); RET(0); }
+    RET((uint32_t)r);
+}
+static void mf_ok_(CPU *c) { RET(0); }
+static void mf_attr_GetUINT32_(CPU *c)
+{
+    mf_obj_t *o = (mf_obj_t *)AP(0);
+    const mf_guid_t *k = (const mf_guid_t *)AP(1);
+    mf_attr_kv_t *e = mf_find_kv(o, k, 0);
+    if (e && A(2)) { wr32(A(2), (uint32_t)e->val); RET(0); }
+    if (A(2)) wr32(A(2), 0);
+    RET(0xC00D36E6u); /* MF_E_ATTRIBUTENOTFOUND */
+}
+static void mf_attr_GetUINT64_(CPU *c)
+{
+    mf_obj_t *o = (mf_obj_t *)AP(0);
+    const mf_guid_t *k = (const mf_guid_t *)AP(1);
+    mf_attr_kv_t *e = mf_find_kv(o, k, 0);
+    if (e && A(2)) { wr64(A(2), e->val); RET(0); }
+    if (k && A(2)) {
+        if (memcmp(k, &MF_MT_FRAME_SIZE_, 16) == 0) { wr64(A(2), (640ull << 32) | 360ull); RET(0); }
+        if (memcmp(k, &MF_MT_FRAME_RATE_, 16) == 0) { wr64(A(2), (30ull << 32) | 1ull); RET(0); }
+        if (memcmp(k, &MF_MT_PIXEL_ASPECT_RATIO_, 16) == 0) { wr64(A(2), (1ull << 32) | 1ull); RET(0); }
+        wr64(A(2), 0);
+    }
+    RET(0xC00D36E6u);
+}
+static void mf_attr_GetGUID_(CPU *c)
+{
+    mf_obj_t *o = (mf_obj_t *)AP(0);
+    const mf_guid_t *k = (const mf_guid_t *)AP(1);
+    mf_attr_kv_t *e = mf_find_kv(o, k, 0);
+    if (e && A(2)) { memcpy(AP(2), &e->gval, 16); RET(0); }
+    if (A(2)) memset(AP(2), 0, 16);
+    RET(0xC00D36E6u);
+}
+static void mf_attr_SetUINT32_(CPU *c) { mf_set_u32_raw((mf_obj_t *)AP(0), (const mf_guid_t *)AP(1), AU(2)); RET(0); }
+static void mf_attr_SetUINT64_(CPU *c) { mf_set_u64_raw((mf_obj_t *)AP(0), (const mf_guid_t *)AP(1), A(2)); RET(0); }
+static void mf_attr_SetGUID_(CPU *c) { mf_set_guid_raw((mf_obj_t *)AP(0), (const mf_guid_t *)AP(1), (const mf_guid_t *)AP(2)); RET(0); }
+static void mf_attr_SetUnknown_(CPU *c)
+{
+    mf_attr_kv_t *e = mf_find_kv((mf_obj_t *)AP(0), (const mf_guid_t *)AP(1), 1);
+    if (e) { e->kind = 4; e->val = A(2); }
+    RET(0);
+}
+static void mf_attr_GetCount_(CPU *c)
+{
+    mf_obj_t *o = (mf_obj_t *)AP(0);
+    if (A(1)) wr32(A(1), o ? (uint32_t)o->nkv : 0);
+    RET(0);
+}
+static void mf_mt_GetMajorType_(CPU *c)
+{
+    mf_obj_t *o = (mf_obj_t *)AP(0);
+    mf_attr_kv_t *e = mf_find_kv(o, &MF_MT_MAJOR_TYPE_, 0);
+    if (A(1)) memcpy(AP(1), e ? &e->gval : &MFMediaType_Video_, 16);
+    RET(0);
+}
+static void mf_mt_GetAudioFormat_(CPU *c)
+{
+    mf_obj_t *o = (mf_obj_t *)AP(0);
+    RET(o ? (uint64_t)(uintptr_t)o->wfx : 0);
+}
+static void mf_sr_GetStreamSelection_(CPU *c) { if (A(2)) wr32(A(2), 1); RET(0); }
+static void mf_sr_SetStreamSelection_(CPU *c) { RET(0); }
+static void mf_sr_GetNativeMediaType_(CPU *c)
+{
+    uint32_t stream = AU(1), idx = AU(2);
+    if (!A(3)) RET(0x80004003u);
+    if (idx > 0) { wr64(A(3), 0); RET(0xC00D36B9u); /* MF_E_NO_MORE_TYPES */ }
+    if (stream == 0 || stream == 0xFFFFFFFCu) {
+        wr64(A(3), (uint64_t)(uintptr_t)mf_new_video_type());
+        RET(0);
+    }
+    if (stream == 1 || stream == 0xFFFFFFFDu) {
+        wr64(A(3), (uint64_t)(uintptr_t)mf_new_audio_type());
+        RET(0);
+    }
+    wr64(A(3), 0);
+    RET(0xC00D36B9u); /* terminates RE Engine stream scan cleanly */
+}
+static void mf_sr_GetCurrentMediaType_(CPU *c)
+{
+    uint32_t stream = AU(1);
+    if (!A(2)) RET(0x80004003u);
+    if (stream == 1 || stream == 0xFFFFFFFDu) {
+        wr64(A(2), (uint64_t)(uintptr_t)mf_new_audio_type());
+        RET(0);
+    }
+    wr64(A(2), (uint64_t)(uintptr_t)mf_new_video_type());
+    RET(0);
+}
+static void mf_sr_ReadSample_(CPU *c)
+{
+    /* ReadSample(this, dwStreamIndex, dwControlFlags, pdwActualStreamIndex, pdwStreamFlags, pllTimestamp, ppSample) */
+    uint32_t stream = AU(1);
+    uint64_t pActual = A(3), pFlags = A(4), pTs = A(5), pSample = A(6);
+    if (pActual) wr32(pActual, (stream == 1 || stream == 0xFFFFFFFDu) ? 1u : 0u);
+    if (pFlags) wr32(pFlags, 0x00000002u); /* MF_SOURCE_READERF_ENDOFSTREAM */
+    if (pTs) wr64(pTs, 0);
+    if (pSample) wr64(pSample, 0);
+    RET(0);
+}
+static void mf_sr_GetPresAttr_(CPU *c)
+{
+    /* GetPresentationAttribute(this, dwStreamIndex, guidAttribute, pvarAttribute) */
+    uint64_t pv = A(3);
+    if (pv) {
+        memset(AP(3), 0, 24);
+        wr16(pv, 21 /* VT_UI8 */);
+        wr64(pv + 8, 1000000ull); /* 0.1 s duration */
+    }
+    RET(0);
+}
+static void mf_dxgi_OpenHandle_(CPU *c) { if (A(1)) wr64(A(1), 1); RET(0); }
+
+static void mf_init_vtables(void)
+{
+    for (int i = 0; i < 40; i++) g_mf_vt_attr[i] = w64_hostfn("IMFAttributes::stub", mf_ok_);
+    g_mf_vt_attr[0] = w64_hostfn("IMFAttributes::QueryInterface", mf_QI_);
+    g_mf_vt_attr[1] = w64_hostfn("IMFAttributes::AddRef", mf_AddRef_);
+    g_mf_vt_attr[2] = w64_hostfn("IMFAttributes::Release", mf_Release_);
+    g_mf_vt_attr[7] = w64_hostfn("IMFAttributes::GetUINT32", mf_attr_GetUINT32_);
+    g_mf_vt_attr[8] = w64_hostfn("IMFAttributes::GetUINT64", mf_attr_GetUINT64_);
+    g_mf_vt_attr[10] = w64_hostfn("IMFAttributes::GetGUID", mf_attr_GetGUID_);
+    g_mf_vt_attr[21] = w64_hostfn("IMFAttributes::SetUINT32", mf_attr_SetUINT32_);
+    g_mf_vt_attr[22] = w64_hostfn("IMFAttributes::SetUINT64", mf_attr_SetUINT64_);
+    g_mf_vt_attr[24] = w64_hostfn("IMFAttributes::SetGUID", mf_attr_SetGUID_);
+    g_mf_vt_attr[27] = w64_hostfn("IMFAttributes::SetUnknown", mf_attr_SetUnknown_);
+    g_mf_vt_attr[30] = w64_hostfn("IMFAttributes::GetCount", mf_attr_GetCount_);
+    g_mf_vt_attr[33] = w64_hostfn("IMFMediaType::GetMajorType", mf_mt_GetMajorType_);
+    g_mf_vt_attr[38] = w64_hostfn("IMFAudioMediaType::GetAudioFormat", mf_mt_GetAudioFormat_);
+
+    for (int i = 0; i < 20; i++) g_mf_vt_bs[i] = w64_hostfn("IMFByteStream::stub", mf_ok_);
+    g_mf_vt_bs[0] = w64_hostfn("IMFByteStream::QueryInterface", mf_QI_);
+    g_mf_vt_bs[1] = w64_hostfn("IMFByteStream::AddRef", mf_AddRef_);
+    g_mf_vt_bs[2] = w64_hostfn("IMFByteStream::Release", mf_Release_);
+
+    for (int i = 0; i < 16; i++) g_mf_vt_sr[i] = w64_hostfn("IMFSourceReader::stub", mf_ok_);
+    g_mf_vt_sr[0] = w64_hostfn("IMFSourceReader::QueryInterface", mf_QI_);
+    g_mf_vt_sr[1] = w64_hostfn("IMFSourceReader::AddRef", mf_AddRef_);
+    g_mf_vt_sr[2] = w64_hostfn("IMFSourceReader::Release", mf_Release_);
+    g_mf_vt_sr[3] = w64_hostfn("IMFSourceReader::GetStreamSelection", mf_sr_GetStreamSelection_);
+    g_mf_vt_sr[4] = w64_hostfn("IMFSourceReader::SetStreamSelection", mf_sr_SetStreamSelection_);
+    g_mf_vt_sr[5] = w64_hostfn("IMFSourceReader::GetNativeMediaType", mf_sr_GetNativeMediaType_);
+    g_mf_vt_sr[6] = w64_hostfn("IMFSourceReader::GetCurrentMediaType", mf_sr_GetCurrentMediaType_);
+    g_mf_vt_sr[7] = w64_hostfn("IMFSourceReader::SetCurrentMediaType", mf_ok_);
+    g_mf_vt_sr[8] = w64_hostfn("IMFSourceReader::SetCurrentPosition", mf_ok_);
+    g_mf_vt_sr[9] = w64_hostfn("IMFSourceReader::ReadSample", mf_sr_ReadSample_);
+    g_mf_vt_sr[10] = w64_hostfn("IMFSourceReader::Flush", mf_ok_);
+    g_mf_vt_sr[11] = w64_hostfn("IMFSourceReader::GetServiceForStream", ret_enotimpl_);
+    g_mf_vt_sr[12] = w64_hostfn("IMFSourceReader::GetPresentationAttribute", mf_sr_GetPresAttr_);
+
+    for (int i = 0; i < 12; i++) g_mf_vt_dxgi[i] = w64_hostfn("IMFDXGIDeviceManager::stub", mf_ok_);
+    g_mf_vt_dxgi[0] = w64_hostfn("IMFDXGIDeviceManager::QueryInterface", mf_QI_);
+    g_mf_vt_dxgi[1] = w64_hostfn("IMFDXGIDeviceManager::AddRef", mf_AddRef_);
+    g_mf_vt_dxgi[2] = w64_hostfn("IMFDXGIDeviceManager::Release", mf_Release_);
+    g_mf_vt_dxgi[5] = w64_hostfn("IMFDXGIDeviceManager::LockDevice", ret_enotimpl_);
+    g_mf_vt_dxgi[6] = w64_hostfn("IMFDXGIDeviceManager::OpenDeviceHandle", mf_dxgi_OpenHandle_);
+}
+
+static void mf_Startup_(CPU *c) { pthread_once(&g_mf_once, mf_init_vtables); RET(0); /* S_OK */ }
 static void mf_Shutdown_(CPU *c) { RET(0); }
+static void mf_CreateAttributes_(CPU *c)
+{
+    pthread_once(&g_mf_once, mf_init_vtables);
+    if (!A(0)) RET(0x80004003u);
+    wr64(A(0), (uint64_t)(uintptr_t)mf_new_obj(0, g_mf_vt_attr));
+    RET(0);
+}
+static void mf_CreateMediaType_(CPU *c)
+{
+    pthread_once(&g_mf_once, mf_init_vtables);
+    if (!A(0)) RET(0x80004003u);
+    wr64(A(0), (uint64_t)(uintptr_t)mf_new_obj(0, g_mf_vt_attr));
+    RET(0);
+}
+static void mf_CreateByteStream_(CPU *c)
+{
+    pthread_once(&g_mf_once, mf_init_vtables);
+    if (!A(1)) RET(0x80004003u);
+    wr64(A(1), (uint64_t)(uintptr_t)mf_new_obj(1, g_mf_vt_bs));
+    RET(0);
+}
+static void mf_CreateSourceReader_(CPU *c)
+{
+    pthread_once(&g_mf_once, mf_init_vtables);
+    if (!A(2)) RET(0x80004003u);
+    wr64(A(2), (uint64_t)(uintptr_t)mf_new_obj(2, g_mf_vt_sr));
+    w64_log("[mf] MFCreateSourceReaderFromByteStream -> shim reader (EOS)");
+    RET(0);
+}
+static void mf_CreateDXGIDeviceManager_(CPU *c)
+{
+    pthread_once(&g_mf_once, mf_init_vtables);
+    if (A(0)) wr32(A(0), 1);
+    if (A(1)) wr64(A(1), (uint64_t)(uintptr_t)mf_new_obj(3, g_mf_vt_dxgi));
+    RET(0);
+}
 static void dinput8_Create_(CPU *c) { if (A(3)) wr64(A(3), 0); RET(0x80004001u); }
 
 #define R(dll, fn, impl) { dll, fn, impl }
@@ -563,11 +882,11 @@ static const w64_export_t re2_compat_exports[] = {
     R("IMM32.dll", "ImmGetDefaultIMEWnd", ret_zero_),
     R("MFPlat.DLL", "MFStartup", mf_Startup_),
     R("MFPlat.DLL", "MFShutdown", mf_Shutdown_),
-    R("MFPlat.DLL", "MFCreateDXGIDeviceManager", ret_enotimpl_),
-    R("MFPlat.DLL", "MFCreateAttributes", ret_enotimpl_),
-    R("MFPlat.DLL", "MFCreateMediaType", ret_enotimpl_),
-    R("MFPlat.DLL", "MFCreateMFByteStreamOnStream", ret_enotimpl_),
-    R("MFReadWrite.dll", "MFCreateSourceReaderFromByteStream", ret_enotimpl_),
+    R("MFPlat.DLL", "MFCreateDXGIDeviceManager", mf_CreateDXGIDeviceManager_),
+    R("MFPlat.DLL", "MFCreateAttributes", mf_CreateAttributes_),
+    R("MFPlat.DLL", "MFCreateMediaType", mf_CreateMediaType_),
+    R("MFPlat.DLL", "MFCreateMFByteStreamOnStream", mf_CreateByteStream_),
+    R("MFReadWrite.dll", "MFCreateSourceReaderFromByteStream", mf_CreateSourceReader_),
     R("PROPSYS.dll", "PropVariantToStringAlloc", ret_enotimpl_),
     R("CRYPT32.dll", "CertOpenSystemStoreW", ret_zero_),
     R("CRYPT32.dll", "CertEnumCertificatesInStore", ret_zero_),

@@ -589,6 +589,15 @@ static void TryAcquireSRWLockExclusive_(CPU *c)
     pthread_mutex_unlock(&s->m);
     RET(ok);
 }
+static void TryAcquireSRWLockShared_(CPU *c)
+{
+    srw_t *s = srw_of(A(0));
+    pthread_mutex_lock(&s->m);
+    int ok = !s->writer && !s->wwait;
+    if (ok) s->readers++;
+    pthread_mutex_unlock(&s->m);
+    RET(ok);
+}
 
 static int timed_wait(pthread_cond_t *cv, pthread_mutex_t *m, uint32_t ms)
 {
@@ -1811,6 +1820,9 @@ static const w64_export_t k32_sync_exports[] = {
     { "KERNEL32.dll", "ReleaseSRWLockExclusive", ReleaseSRWLockExclusive_ },
     { "KERNEL32.dll", "ReleaseSRWLockShared", ReleaseSRWLockShared_ },
     { "KERNEL32.dll", "TryAcquireSRWLockExclusive", TryAcquireSRWLockExclusive_ },
+    { "KERNEL32.dll", "TryAcquireSRWLockShared", TryAcquireSRWLockShared_ },
+    { "ntdll.dll", "RtlTryAcquireSRWLockExclusive", TryAcquireSRWLockExclusive_ },
+    { "ntdll.dll", "RtlTryAcquireSRWLockShared", TryAcquireSRWLockShared_ },
     { "KERNEL32.dll", "SleepConditionVariableSRW", SleepConditionVariableSRW_ },
     { "KERNEL32.dll", "WakeConditionVariable", WakeConditionVariable_ },
     { "KERNEL32.dll", "WakeAllConditionVariable", WakeAllConditionVariable_ },

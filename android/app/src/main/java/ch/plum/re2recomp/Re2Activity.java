@@ -29,7 +29,12 @@ public class Re2Activity extends SDLActivity {
     }
 
     @Override protected String[] getArguments() {
-        return new String[] { Launcher.gameDir(this).getAbsolutePath(), Launcher.userDir(this).getAbsolutePath() };
+        String g = getIntent() != null ? getIntent().getStringExtra("game_dir") : null;
+        String u = getIntent() != null ? getIntent().getStringExtra("user_dir") : null;
+        return new String[] {
+            g != null ? g : Launcher.gameDir(this).getAbsolutePath(),
+            u != null ? u : Launcher.userDir(this).getAbsolutePath()
+        };
     }
 
     static native void nativeSetPad(int buttons, int lt, int rt, int lx, int ly, int rx, int ry);
@@ -40,8 +45,9 @@ public class Re2Activity extends SDLActivity {
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         if (mSurface == null) return;
+        android.content.Intent in = getIntent();
         SharedPreferences prefs = getSharedPreferences(Launcher.PREFS, MODE_PRIVATE);
-        touchMode = prefs.getString(Launcher.PREF_TOUCH, "auto");
+        touchMode = (in != null && in.hasExtra("touch_mode")) ? in.getStringExtra("touch_mode") : prefs.getString(Launcher.PREF_TOUCH, "auto");
         if (mLayout != null) {
             padView = new PadView(this, touchMode);
             mLayout.addView(padView,
@@ -49,28 +55,44 @@ public class Re2Activity extends SDLActivity {
         }
 
         /* Accessible saves in Android/media/<pkg>/saves */
-        nativeSetenv("W64_SAVEDIR", Launcher.saveDir(this).getAbsolutePath());
+        String saveDir = (in != null && in.hasExtra("save_dir")) ? in.getStringExtra("save_dir") : Launcher.saveDir(this).getAbsolutePath();
+        nativeSetenv("W64_SAVEDIR", saveDir);
 
         /* Graphics preset & FPS cap */
-        nativeSetenv("W64_GFX_PRESET", prefs.getString(Launcher.PREF_PRESET, "low"));
-        nativeSetenv("W64_FPS_CAP", String.valueOf(prefs.getInt(Launcher.PREF_FPS, 60)));
+        String preset = (in != null && in.hasExtra("gfx_preset")) ? in.getStringExtra("gfx_preset") : prefs.getString(Launcher.PREF_PRESET, "low");
+        int fpsCap = (in != null && in.hasExtra("fps_cap")) ? in.getIntExtra("fps_cap", 60) : prefs.getInt(Launcher.PREF_FPS, 60);
+        nativeSetenv("W64_GFX_PRESET", preset);
+        nativeSetenv("W64_FPS_CAP", String.valueOf(fpsCap));
+        android.view.WindowManager.LayoutParams lp = getWindow().getAttributes();
+        lp.preferredRefreshRate = (float) fpsCap;
+        getWindow().setAttributes(lp);
 
         /* Vulkan driver selection (Auto / Bundled Turnip / System / Custom .zip/.so) */
         File vkTmp = new File(getCacheDir(), "adrenotools");
         vkTmp.mkdirs();
         nativeSetenv("RE2_VK_TEMP_DIR", vkTmp.getAbsolutePath());
-        VulkanDriverManager.CustomDriver cd = VulkanDriverManager.findSelected(this, prefs);
-        if (cd != null) {
+        String vkMode = (in != null && in.hasExtra("vk_driver")) ? in.getStringExtra("vk_driver") : null;
+        if ("custom".equals(vkMode)) {
             nativeSetenv("RE2_VK_DRIVER", "custom");
-            nativeSetenv("RE2_VK_DRIVER_DIR", cd.dirPath);
-            nativeSetenv("RE2_VK_DRIVER_LIB", cd.libName);
-            nativeSetenv("RE2_VK_DRIVER_NAME", cd.name);
+            nativeSetenv("RE2_VK_DRIVER_DIR", in.getStringExtra("vk_dir"));
+            nativeSetenv("RE2_VK_DRIVER_LIB", in.getStringExtra("vk_lib"));
+            nativeSetenv("RE2_VK_DRIVER_NAME", in.getStringExtra("vk_name"));
+        } else if (vkMode != null) {
+            nativeSetenv("RE2_VK_DRIVER", vkMode);
         } else {
-            nativeSetenv("RE2_VK_DRIVER", prefs.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto"));
+            VulkanDriverManager.CustomDriver cd = VulkanDriverManager.findSelected(this, prefs);
+            if (cd != null) {
+                nativeSetenv("RE2_VK_DRIVER", "custom");
+                nativeSetenv("RE2_VK_DRIVER_DIR", cd.dirPath);
+                nativeSetenv("RE2_VK_DRIVER_LIB", cd.libName);
+                nativeSetenv("RE2_VK_DRIVER_NAME", cd.name);
+            } else {
+                nativeSetenv("RE2_VK_DRIVER", prefs.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto"));
+            }
         }
 
         /* Internal render resolution scaling (preserving exact device aspect ratio) */
-        String resMode = prefs.getString(Launcher.PREF_RES, "720");
+        String resMode = (in != null && in.hasExtra("res_mode")) ? in.getStringExtra("res_mode") : prefs.getString(Launcher.PREF_RES, "720");
         if (!"native".equals(resMode)) {
             int maxW = "540".equals(resMode) ? 960 : "900".equals(resMode) ? 1600 : 1280;
             DisplayMetrics dm = new DisplayMetrics();

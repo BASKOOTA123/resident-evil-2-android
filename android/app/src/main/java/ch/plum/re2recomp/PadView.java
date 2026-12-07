@@ -98,7 +98,7 @@ public class PadView extends View {
         btns[10].r.set(stickCx + stickR * 1.25f - sb, stickCy + stickR * 0.85f - sb, stickCx + stickR * 1.25f + sb, stickCy + stickR * 0.85f + sb);
         btns[11].r.set(cx - d * 2.25f - sb, cy + d - sb, cx - d * 2.25f + sb, cy + d + sb);
         /* D-Pad (RE2 Quick Weapon Slots) positioned cleanly right of the left stick */
-        float dcx = stickCx + u * 3.1f, dcy = h - u * 4.4f, db = u * 0.52f, dd = u * 0.86f;
+        float dcx = stickCx + u * 3.1f, dcy = h - u * 4.4f, db = u * 0.48f, dd = u * 1.06f;
         btns[12].r.set(dcx - db, dcy - dd - db, dcx + db, dcy - dd + db); // Up
         btns[13].r.set(dcx - db, dcy + dd - db, dcx + db, dcy + dd + db); // Down
         btns[14].r.set(dcx - dd - db, dcy - db, dcx - dd + db, dcy + db); // Left

@@ -10,23 +10,23 @@ Eine Clean-Room-On-Device-Rekompilierung (x86-64 → ARM64) von **Resident Evil 
 
 > **Rechtlicher Hinweis:** Es wird deine eigene, legal erworbene PC-Version von *Resident Evil 2 / Biohazard RE:2* (Steam-Beta-Branch `dx11_non-rt`) benötigt. Die APK enthält ausschließlich Open-Source-Runtime-/JIT-Code und kompiliert Funktionen direkt auf dem Gerät aus deiner eigenen `re2.exe` in einen lokalen Cache.
 
-## Host-verifizierte Screenshots (Linux x86-64 · Cranelift Lazy JIT · DXVK-Native D3D11)
+## Android-ARM64-Hardware-Screenshots (AYN Odin3 · Snapdragon 8 Elite · Adreno 830)
 
-| RE-Engine-Start | 3D-Regen-Charakterauswahl (Leon S. Kennedy) |
+| Spielbare 3D-Tankstelle (`52,5 fps` angezeigt) | MIZOIL-Innenraum & volumetrische Taschenlampe |
 |---|---|
-| ![RE Engine Logo](docs/images/host-re-engine-logo.jpg) | ![Leon 3D-Regen-Menü](docs/images/host-leon-menu-3d.jpg) |
+| ![3D-Tankstellen-Gameplay](docs/images/android-gas-station-3d.jpg) | ![Tankstelle Innenraum Taschenlampe](docs/images/android-gas-station-flashlight.jpg) |
 
-| Ersteinrichtung (XInput) | Schwierigkeitsgrad |
+| 3D-Regen-Charakterauswahl & Touch-Overlay | Zweisprachiger Android-Launcher (DE / EN) |
 |---|---|
-| ![Initial Settings](docs/images/host-initial-settings.jpg) | ![Difficulty Select](docs/images/host-difficulty-select.jpg) |
+| ![Leon 3D-Regen-Menü](docs/images/android-leon-menu-3d.jpg) | ![Android-Launcher](docs/images/android-launcher-de.jpg) |
 
-> **Verifizierungsstatus:** Auf dem Linux-x86-64-Host verifiziert bis Boot-Logos, Setup-Assistent, Echtzeit-3D-Charakterauswahl, Schwierigkeitsauswahl und 3D-Level-Load (`55.000+` JIT-Funktionen, `61` Compute-Shader, Live-WASAPI-Audio). Details zur Trennung zwischen Host- und Android-Hardware-Verifizierung stehen in [port/RECOMP_STATUS.md](port/RECOMP_STATUS.md).
+> **Hardware-Verifizierung:** Live auf physischer ARM64-Android-Hardware (**AYN Odin3**, Snapdragon 8 Elite / Adreno 830, Android 15) verifiziert — vom Kaltstart über den Setup-Assistenten, 3D-Charakterauswahl (`121 fps`) und 3D-Intro-Cutscene (`60–88 fps`) bis ins spielbare **3D-Tankstellen-Gameplay draußen & im MIZOIL-Innenraum mit Taschenlampe (`52,5 fps` via SurfaceFlinger bei 720p Niedrig)**, Laufen/Kamera/Interaktion, fehlerfreiem AAudio (`0/1000` Aussetzer) und Offline-Autosaves (`Android/media/ch.plum.re2recomp/saves/`). Details in [port/RECOMP_STATUS.md](port/RECOMP_STATUS.md).
 
 ## Architektur & Features
-- **On-Device Cranelift ARM64 Lazy JIT (`jit/`):** `iced-x86`-Decoder + Cranelift-`0.138`-ARM64-Backend mit automatischem Splitting für RE-Engine-Megafunktionen (`MAX_INSNS = 4096`), W^X-4-MiB-Slabs, Win64-SEH, Cross-Frame-`setjmp`/`longjmp` und persistentem Disk-Cache (`re2jit-v1`).
-- **Direct3D 11 → Vulkan (`gfx/dxvk/`):** DXVK-Native `1.9.2b` mit Mobil-Fixes (`d3d11.floatControls = False` auf Qualcomm-Treibern, Fence-basiertes `DxvkGpuEvent`, opakes Present-Alpha, `IDXGIFactory1`-Cache, `libadrenotools` mit Auto-Turnip für Adreno 6xx, System-Vulkan für Adreno 7xx/8xx & Mali sowie Import eigener `.zip`/`.so`-Vulkan-Treiber).
-- **Audio & Steuerung:** WASAPI 48 kHz Stereo-Float → SDL3 AAudio, natives XInput-Gamepad (blendet Touch automatisch aus) sowie RE2-Touch-Overlay inkl. D-Pad-Schnellwaffen-Slots.
-- **Speicher & Spielstände:** Automatische SD-Karten-Erkennung (`getExternalFilesDirs`) für das ~23,5 GB große `re_chunk_000.pak`, Ordner- & ZIP64-Import im zweisprachigen Launcher (EN/DE), Offline-Spielstände unter `Android/media/ch.plum.re2recomp/saves/` und 1-Tap-Diagnose-Log-Kopie.
+- **On-Device Cranelift ARM64 Lazy JIT (`jit/`):** `iced-x86`-Decoder + Cranelift-`0.138`-ARM64-Backend mit automatischem Splitting für RE-Engine-Megafunktionen (`MAX_INSNS = 4096`), standardmäßig aktivierter ARM64-x86-TSO-Speicherordnung (`re2jit-v3`), W^X-4-MiB-Slabs, Win64-SEH, Cross-Frame-`setjmp`/`longjmp` und persistentem Disk-Cache (inkl. automatischer Bereinigung alter Cache-Versionen).
+- **Direct3D 11 → Vulkan (`gfx/dxvk/`):** DXVK-Native `1.9.2b` mit Mobil-Fixes (`d3d11.floatControls = False` und `d3d11.relaxedBarriers = True` auf Qualcomm-Treibern, Mega-Compute-Shader-Guard gegen Qualcomm-Adreno-Compiler-Hangs, Fence-basiertes `DxvkGpuEvent`, opakes Present-Alpha, `IDXGIFactory1`-Cache, `libadrenotools` mit Auto-Turnip für Adreno 6xx, System-Vulkan für Adreno 7xx/8xx & Mali sowie Import eigener `.zip`/`.so`-Vulkan-Treiber).
+- **Audio & Steuerung:** WASAPI 48 kHz Stereo-Float → SDL3 AAudio mit adaptiver Queue-Größe und Fallback, natives XInput-Gamepad (blendet Touch automatisch aus) sowie RE2-Touch-Overlay inkl. D-Pad-Schnellwaffen-Slots und Kamera-Drag.
+- **Speicher, Spielstände & Lifecycle:** Automatische SD-Karten-Erkennung (`getExternalFilesDirs`) für das ~23,5 GB große `re_chunk_000.pak`, Ordner- & ZIP64-Import im zweisprachigen Launcher (EN/DE), isolierter `:game`-Prozess für saubere Neustarts ohne Force-Stop, asynchrone Offline-Spielstände (`ISteamRemoteStorage014`) unter `Android/media/ch.plum.re2recomp/saves/` und 1-Tap-Diagnose-Log-Kopie.
 
 ## Benötigte PC-Dateien
 Wähle in Steam den Beta-Branch **`dx11_non-rt`** (DirectX 11 ohne Raytracing) und importiere den PC-Ordner mit mindestens:
@@ -37,4 +37,4 @@ Wähle in Steam den Beta-Branch **`dx11_non-rt`** (DirectX 11 ohne Raytracing) u
 ```sh
 ./build.sh --lazy
 ```
-Erzeugt eine 16-KiB-ausgerichtete, v2+v3-signierte Clean-Room-ARM64-APK unter `out/ResidentEvil2-Android-Lazy-0.1.0.apk` inkl. `out/SHA256SUMS.txt`.
+Erzeugt eine 16-KiB-ausgerichtete, v2+v3-signierte Clean-Room-ARM64-APK unter `out/ResidentEvil2-Android-Lazy-0.2.1.apk` inkl. `out/SHA256SUMS.txt`.

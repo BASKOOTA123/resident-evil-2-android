@@ -853,6 +853,53 @@ for _pf in (
             "  o_color.a = 1.0f;\n"
             "}")
 
+# ---- Qualcomm Adreno proprietary driver: guard mega compute uber-shaders -----------------------
+# Adreno 830 proprietary compiler (E031.47.18.49 / driver 0800.72) hangs the GPU watchdog
+# (Adreno-GSL log_gpu_snapshot -> VK_ERROR_DEVICE_LOST) on >200 KB single-workgroup compute
+# uber-shaders with dozens of nested loops and OpControlBarriers (e.g. RE Engine 310 KB
+# GPU cloth/chain solver). Record uncompressed SPIR-V size once at shader creation and skip
+# dispatching mega compute shaders on Qualcomm proprietary drivers (HP_ADRENO_SAFE_CS=0 opts out).
+replace("src/dxvk/dxvk_shader.h",
+        "    std::string debugName() const {\n      return m_key.toString();\n    }\n",
+        "    std::string debugName() const {\n      return m_key.toString();\n    }\n\n"
+        "    size_t spirvBytes() const {\n      return m_spirvBytes;\n    }\n")
+replace("src/dxvk/dxvk_shader.h",
+        "    VkShaderStageFlagBits m_stage;\n    SpirvCompressedBuffer m_code;\n",
+        "    VkShaderStageFlagBits m_stage;\n    SpirvCompressedBuffer m_code;\n    size_t                m_spirvBytes = 0;\n")
+replace("src/dxvk/dxvk_shader.cpp",
+        "  : m_stage(stage), m_code(code), m_interface(iface),\n    m_options(options), m_constData(std::move(constData)) {",
+        "  : m_stage(stage), m_code(code), m_spirvBytes(code.size()), m_interface(iface),\n    m_options(options), m_constData(std::move(constData)) {")
+replace("src/dxvk/dxvk_context.cpp",
+        '#include "dxvk_context.h"\n',
+        '#include "dxvk_context.h"\n#include <cstdlib>\n#include <cstring>\n#include <mutex>\n#include <unordered_set>\n')
+replace("src/dxvk/dxvk_context.cpp",
+        "  void DxvkContext::dispatch(\n          uint32_t x,\n          uint32_t y,\n          uint32_t z) {\n",
+        "  static bool hpAdrenoSkipMegaCs(const Rc<DxvkDevice>& dev, const Rc<DxvkShader>& cs) {\n"
+        "    if (cs == nullptr) return false;\n"
+        "    if (const char* sk = getenv(\"HP_SKIP_SHADERS\")) {\n"
+        "      if (*sk && cs->debugName().find(sk) != std::string::npos) return true;\n"
+        "    }\n"
+        "    static int safeCs = -1;\n"
+        "    if (safeCs < 0) { const char* e = getenv(\"HP_ADRENO_SAFE_CS\"); safeCs = (e && *e) ? atoi(e) : 1; }\n"
+        "    if (!safeCs) return false;\n"
+        "    const auto& drv = dev->adapter()->devicePropertiesExt().khrDeviceDriverProperties;\n"
+        "    if (drv.driverID != VK_DRIVER_ID_QUALCOMM_PROPRIETARY_KHR) return false;\n"
+        "    if (cs->spirvBytes() < 200000u) return false;\n"
+        "    static std::mutex mu;\n"
+        "    static std::unordered_set<size_t> logged;\n"
+        "    size_t h = cs->getHash();\n"
+        "    std::lock_guard<std::mutex> lk(mu);\n"
+        "    if (logged.insert(h).second)\n"
+        "      Logger::warn(str::format(\"hp: Qualcomm Adreno guard skipping mega compute shader \", cs->debugName(), \" (\", cs->spirvBytes(), \" B)\"));\n"
+        "    return true;\n"
+        "  }\n\n"
+        "  void DxvkContext::dispatch(\n          uint32_t x,\n          uint32_t y,\n          uint32_t z) {\n"
+        "    if (hpAdrenoSkipMegaCs(m_device, m_state.cp.shaders.cs)) return;\n")
+replace("src/dxvk/dxvk_context.cpp",
+        "  void DxvkContext::dispatchIndirect(\n          VkDeviceSize      offset) {\n",
+        "  void DxvkContext::dispatchIndirect(\n          VkDeviceSize      offset) {\n"
+        "    if (hpAdrenoSkipMegaCs(m_device, m_state.cp.shaders.cs)) return;\n")
+
 # ---- Custom Vulkan driver hook (libadrenotools / Turnip / user custom .zip/.so) ----------------
 replace("src/vulkan/vulkan_loader.cpp",
         "  static const PFN_vkGetInstanceProcAddr GetInstanceProcAddr = vkGetInstanceProcAddr;\n",

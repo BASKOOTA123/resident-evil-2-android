@@ -7,10 +7,13 @@
 #include <SDL3/SDL.h>
 #include <android/log.h>
 #include <android/native_window.h>
+#include <dlfcn.h>
 #include <jni.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/system_properties.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 void *hp_wsi_set_window(ANativeWindow *window);
@@ -33,6 +36,45 @@ unsigned long hp_present_count(void);
 void w64_xinput_set(int idx, int connected, uint16_t buttons, uint8_t lt, uint8_t rt,
                     int16_t lx, int16_t ly, int16_t rx, int16_t ry);
 
+extern __thread uint8_t *w64_teb;
+CPU *w64_cpu(void);
+const char *w64_current_hostfn(void);
+
+static void on_fault(int sig, siginfo_t *si, void *uc)
+{
+    void *hpc = NULL;
+    unsigned long long lr = 0, sp = 0;
+#if defined(__aarch64__)
+    if (uc) {
+        const mcontext_t *mc = &((ucontext_t *)uc)->uc_mcontext;
+        hpc = (void *)(uintptr_t)mc->pc;
+        lr = (unsigned long long)mc->regs[30];
+        sp = (unsigned long long)mc->sp;
+    }
+#elif defined(__x86_64__)
+    if (uc) hpc = (void *)((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP];
+#endif
+    Dl_info dli;
+    memset(&dli, 0, sizeof dli);
+    const char *hsym = (hpc && dladdr(hpc, &dli) && dli.dli_sname) ? dli.dli_sname : "?";
+    const char *hobj = (hpc && dli.dli_fname) ? dli.dli_fname : "?";
+    uint64_t gva = 0;
+    size_t goff = 0;
+#ifdef W64_LAZY_JIT
+    extern uint64_t w64_jit_lookup_host_pc(size_t host_pc, size_t *off_out);
+    if (hpc) gva = w64_jit_lookup_host_pc((size_t)(uintptr_t)hpc, &goff);
+#endif
+    w64_log("[CRASH] signal %d addr=%p host_pc=%p (%s in %s) lr=%#llx sp=%#llx guest_fn=%#llx+%#zx last_hostfn=%s",
+            sig, si ? si->si_addr : NULL, hpc, hsym, hobj, lr, sp,
+            (unsigned long long)gva, goff, w64_current_hostfn());
+#ifdef W64_LAZY_JIT
+    { void w64_jit_sync_fault(CPU *c); if (w64_teb) w64_jit_sync_fault(w64_cpu()); }
+#endif
+    if (w64_teb) w64_backtrace(w64_cpu());
+    fflush(stderr);
+    _exit(128 + sig);
+}
+
 void w64_shutdown(int code)
 {
     w64_log("[android] exit %d", code);
@@ -50,7 +92,7 @@ static void env_from_property(void)
         if (!eq) continue;
         *eq = 0;
         setenv(t, eq + 1, 1);
-        __android_log_print(ANDROID_LOG_INFO, "re2recomp", "env %s=%s", t, eq + 1);
+        __android_log_print(ANDROID_LOG_INFO, "RE2Recomp", "env %s=%s", t, eq + 1);
     }
 }
 
@@ -116,6 +158,12 @@ int w64_audio_sink_open(int rate, int channels)
     SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, low_latency ? "512" : "1024");
     SDL_AudioSpec spec = { SDL_AUDIO_F32, channels, rate };
     g_astream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+    if (!g_astream && low_latency) {
+        low_latency = 0;
+        SDL_SetHint(SDL_HINT_ANDROID_LOW_LATENCY_AUDIO, "0");
+        SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "1024");
+        g_astream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+    }
     if (!g_astream) {
         w64_log("[android] audio: %s", SDL_GetError());
         pthread_mutex_unlock(&g_audio_mu);
@@ -356,6 +404,26 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     snprintf(w64_userdir, sizeof w64_userdir, "%s", argc > 2 ? argv[2] : "/sdcard/Android/data/ch.plum.re2recomp/files/user");
     mkdir(w64_userdir, 0777);
     setenv("DXVK_STATE_CACHE_PATH", w64_userdir, 0);
+    setenv("DXVK_LOG_PATH", w64_userdir, 0);
+    {
+        char errp[1200];
+        snprintf(errp, sizeof errp, "%s/stderr.log", w64_userdir);
+        if (freopen(errp, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
+    }
+    {
+        static uint8_t altstack[1 << 16];
+        stack_t ss = { .ss_sp = altstack, .ss_size = sizeof altstack };
+        sigaltstack(&ss, NULL);
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_sigaction = on_fault;
+        sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        sigaction(SIGSEGV, &sa, NULL);
+        sigaction(SIGBUS, &sa, NULL);
+        sigaction(SIGILL, &sa, NULL);
+        sigaction(SIGFPE, &sa, NULL);
+        sigaction(SIGABRT, &sa, NULL);
+    }
     if (!getenv("DXVK_CONFIG_FILE")) {
         char confp[1200];
         snprintf(confp, sizeof confp, "%s/dxvk.conf", w64_userdir);
@@ -364,7 +432,8 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
             fputs(
                 "d3d11.disableMsaa = True\n"
                 "d3d11.relaxedBarriers = True\n"
-                "d3d11.constantBufferRangeCheck = False\n", cf);
+                "d3d11.constantBufferRangeCheck = True\n"
+                "d3d11.floatControls = False\n", cf);
             fclose(cf);
             setenv("DXVK_CONFIG_FILE", confp, 0);
         }
@@ -403,7 +472,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     /* Self-describing startup diagnostic header (also persisted for 1-Tap Copy Log). */
     w64_log("[diag] GPU: %s", re2GetDetectedGpu());
     w64_log("[diag] %s", re2GetVulkanDriverSummary());
-    w64_log("[diag] Render: %dx%d | Preset: %s | FPS cap: %d | JIT: re2jit-v1", g_sw, g_sh, preset, fps_cap);
+    w64_log("[diag] Render: %dx%d | Preset: %s | FPS cap: %d | JIT: re2jit-v3", g_sw, g_sh, preset, fps_cap);
     w64_log("[diag] Game: %s | User: %s | Saves: %s", w64_gamedir, w64_userdir,
             getenv("W64_SAVEDIR") ? getenv("W64_SAVEDIR") : "(default)");
     {
@@ -411,7 +480,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
         snprintf(diagp, sizeof diagp, "%s/last_diag.txt", w64_userdir);
         FILE *df = fopen(diagp, "w");
         if (df) {
-            fprintf(df, "GPU: %s\n%s\nRender: %dx%d | Preset: %s | FPS: %d | JIT: re2jit-v1\n",
+            fprintf(df, "GPU: %s\n%s\nRender: %dx%d | Preset: %s | FPS: %d | JIT: re2jit-v3\n",
                     re2GetDetectedGpu(), re2GetVulkanDriverSummary(), g_sw, g_sh, preset, fps_cap);
             fclose(df);
         }

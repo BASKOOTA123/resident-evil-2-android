@@ -214,7 +214,11 @@ public class Launcher extends Activity {
 
     private void updateJitCacheButton() {
         if (clearJitBtn == null) return;
-        long bytes = dirSize(jitCacheDir(this));
+        File u = userDir(this);
+        long bytes = dirSize(jitCacheDir(this))
+                + dirSize(new File(u, "dxvk_cache"))
+                + dirSize(new File(u, "app_process64.dxvk-cache"))
+                + dirSize(new File(u, "vk_pipeline.cache"));
         String sz = bytes <= 0L
                 ? getString(R.string.status_jit_cache_empty)
                 : String.format(Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024.0));
@@ -239,7 +243,7 @@ public class Launcher extends Activity {
         sb.append("=== Resident Evil 2 Android Diagnostic Header ===\n");
         sb.append("App: v").append(BuildConfig.VERSION_NAME)
           .append(" (code ").append(BuildConfig.VERSION_CODE)
-          .append(BuildConfig.LAZY_JIT ? ", Lazy JIT re2jit-v1" : ", AOT").append(")\n");
+          .append(BuildConfig.LAZY_JIT ? ", Lazy JIT re2jit-v3" : ", AOT").append(")\n");
         sb.append("Device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
           .append(" (Android ").append(Build.VERSION.RELEASE).append(" / API ").append(Build.VERSION.SDK_INT).append(")\n");
         sb.append("Launcher Settings: res=").append(p.getString(PREF_RES, "720"))
@@ -278,6 +282,13 @@ public class Launcher extends Activity {
                 if (suppressed > 0) sb.append("[copy-log] filtered ").append(suppressed).append(" noisy lines\n");
             } catch (Exception e) {
                 sb.append("[copy-log] read error: ").append(e.getMessage()).append('\n');
+            }
+        }
+        File errFile = new File(userDir(this), "stderr.log");
+        if (errFile.isFile() && errFile.length() > 0L) {
+            String errTail = readSmallFile(errFile);
+            if (!errTail.isEmpty()) {
+                sb.append("\n--- stderr / JIT ---\n").append(errTail).append('\n');
             }
         }
         String out = sb.toString();
@@ -329,7 +340,7 @@ public class Launcher extends Activity {
         bar.setVisibility(View.GONE);
         col.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(14)));
 
-        LinearLayout.LayoutParams wp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        LinearLayout.LayoutParams wp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -347,10 +358,10 @@ public class Launcher extends Activity {
         cancelBtn.setText(R.string.btn_cancel);
         cancelBtn.setVisibility(View.GONE);
         cancelBtn.setOnClickListener(v -> { if (importer != null) importer.cancel(); });
-        row.addView(play, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.8f));
+        row.addView(play, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.8f));
         row.addView(importBtn, wp);
-        row.addView(packBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f));
-        row.addView(cancelBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        row.addView(packBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.2f));
+        row.addView(cancelBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
         col.addView(row);
 
         LinearLayout settingsRow1 = new LinearLayout(this);
@@ -412,9 +423,9 @@ public class Launcher extends Activity {
             p.edit().putString(PREF_TOUCH, next).apply();
             updateSettingButtons();
         });
-        settingsRow2.addView(drvBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f));
+        settingsRow2.addView(drvBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.3f));
         settingsRow2.addView(importDrvBtn, wp);
-        settingsRow2.addView(removeDrvBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        settingsRow2.addView(removeDrvBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
         settingsRow2.addView(touchBtn, wp);
         col.addView(settingsRow2);
         updateSettingButtons();
@@ -425,7 +436,11 @@ public class Launcher extends Activity {
         if (BuildConfig.LAZY_JIT) {
             clearJitBtn = new Button(this);
             clearJitBtn.setOnClickListener(v -> {
+                File u = userDir(this);
                 deleteRecursive(jitCacheDir(this));
+                deleteRecursive(new File(u, "dxvk_cache"));
+                new File(u, "app_process64.dxvk-cache").delete();
+                new File(u, "vk_pipeline.cache").delete();
                 updateJitCacheButton();
                 status.setText(R.string.status_jit_cache_cleared);
             });
@@ -450,6 +465,9 @@ public class Launcher extends Activity {
         sv.addView(col);
         setContentView(sv);
         refresh();
+        if (getIntent().getBooleanExtra("autostart", false) && GameImporter.installed(gameDir(this))) {
+            startGame();
+        }
     }
 
     @Override protected void onResume() {
@@ -532,7 +550,25 @@ public class Launcher extends Activity {
     }
 
     private void startGame() {
-        startActivity(new Intent(this, Re2Activity.class));
+        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+        Intent i = new Intent(this, Re2Activity.class);
+        i.putExtra("game_dir", gameDir(this).getAbsolutePath());
+        i.putExtra("user_dir", userDir(this).getAbsolutePath());
+        i.putExtra("save_dir", saveDir(this).getAbsolutePath());
+        i.putExtra("res_mode", p.getString(PREF_RES, "720"));
+        i.putExtra("gfx_preset", p.getString(PREF_PRESET, "low"));
+        i.putExtra("fps_cap", p.getInt(PREF_FPS, 60));
+        i.putExtra("touch_mode", p.getString(PREF_TOUCH, "auto"));
+        VulkanDriverManager.CustomDriver cd = VulkanDriverManager.findSelected(this, p);
+        if (cd != null) {
+            i.putExtra("vk_driver", "custom");
+            i.putExtra("vk_dir", cd.dirPath);
+            i.putExtra("vk_lib", cd.libName);
+            i.putExtra("vk_name", cd.name);
+        } else {
+            i.putExtra("vk_driver", p.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto"));
+        }
+        startActivity(i);
     }
 
     private void pickPack() {

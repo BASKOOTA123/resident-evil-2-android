@@ -26,6 +26,7 @@ static void steam_save_path(const char *rel, char *out, size_t cap)
     char clean[256];
     size_t j = 0;
     if (rel) {
+        while (*rel == '.' || *rel == '/' || *rel == '\\') rel++;
         for (size_t i = 0; rel[i] && j + 1 < sizeof clean; i++) {
             char ch = rel[i];
             if (ch == '/' || ch == '\\') ch = '_';
@@ -52,12 +53,139 @@ static void SteamInternal_SteamAPI_Init_(CPU *c)
     RET(steam_fake() ? 0 : 2);
 }
 static void SteamAPI_GetHSteamUser_(CPU *c) { RET(1); }
-static void SteamAPI_RunCallbacks_(CPU *c) { RETV(); }
 static void SteamAPI_Shutdown_(CPU *c) { RETV(); }
 static void SteamAPI_RegisterCallback_(CPU *c) { RETV(); }
 static void SteamAPI_UnregisterCallback_(CPU *c) { RETV(); }
-static void SteamAPI_RegisterCallResult_(CPU *c) { RETV(); }
-static void SteamAPI_UnregisterCallResult_(CPU *c) { RETV(); }
+
+/* ---- Async SteamAPICall_t table for ISteamRemoteStorage014 saves ---- */
+typedef struct {
+    uint64_t call_id;
+    int      kind;      /* 1 = FileWriteAsync (1331), 2 = FileReadAsync (1332) */
+    int32_t  eresult;
+    uint32_t offset;
+    uint32_t cub_read;
+    uint8_t *read_buf;
+} steam_apicall_t;
+
+typedef struct {
+    uint64_t cb_ptr;
+    uint64_t call_id;
+} steam_callres_t;
+
+#define MAX_STEAM_CALLS 64
+static steam_apicall_t g_apicalls[MAX_STEAM_CALLS];
+static steam_callres_t g_callres[MAX_STEAM_CALLS];
+static uint64_t        g_next_apicall = 1;
+static pthread_mutex_t g_call_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static uint64_t apicall_add(int kind, int32_t eresult, uint32_t offset, uint32_t cub_read, uint8_t *buf)
+{
+    pthread_mutex_lock(&g_call_mu);
+    uint64_t id = g_next_apicall++;
+    int slot = -1;
+    for (int i = 0; i < MAX_STEAM_CALLS; i++) {
+        if (g_apicalls[i].call_id == 0) { slot = i; break; }
+    }
+    if (slot < 0) {
+        slot = (int)(id % MAX_STEAM_CALLS);
+        free(g_apicalls[slot].read_buf);
+    }
+    g_apicalls[slot].call_id = id;
+    g_apicalls[slot].kind = kind;
+    g_apicalls[slot].eresult = eresult;
+    g_apicalls[slot].offset = offset;
+    g_apicalls[slot].cub_read = cub_read;
+    g_apicalls[slot].read_buf = buf;
+    pthread_mutex_unlock(&g_call_mu);
+    return id;
+}
+
+static int apicall_fill_result(uint64_t id, void *out, uint32_t cap)
+{
+    pthread_mutex_lock(&g_call_mu);
+    int found = 0;
+    for (int i = 0; i < MAX_STEAM_CALLS; i++) {
+        if (g_apicalls[i].call_id == id) {
+            if (g_apicalls[i].kind == 1 && cap >= 4) {
+                /* RemoteStorageFileWriteAsyncComplete_t */
+                memcpy(out, &g_apicalls[i].eresult, 4);
+                found = 1;
+            } else if (g_apicalls[i].kind == 2 && cap >= 20) {
+                /* RemoteStorageFileReadAsyncComplete_t */
+                struct { uint64_t h; int32_t res; uint32_t off; uint32_t cub; } r = {
+                    g_apicalls[i].call_id, g_apicalls[i].eresult, g_apicalls[i].offset, g_apicalls[i].cub_read
+                };
+                memcpy(out, &r, sizeof r);
+                found = 2;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_call_mu);
+    return found;
+}
+
+static void SteamAPI_RegisterCallResult_(CPU *c)
+{
+    uint64_t cb = A(0), id = A(1);
+    if (!cb || !id) RETV();
+    pthread_mutex_lock(&g_call_mu);
+    for (int i = 0; i < MAX_STEAM_CALLS; i++) {
+        if (g_callres[i].cb_ptr == cb && g_callres[i].call_id == id) { pthread_mutex_unlock(&g_call_mu); RETV(); }
+    }
+    for (int i = 0; i < MAX_STEAM_CALLS; i++) {
+        if (g_callres[i].cb_ptr == 0) { g_callres[i].cb_ptr = cb; g_callres[i].call_id = id; break; }
+    }
+    pthread_mutex_unlock(&g_call_mu);
+    RETV();
+}
+
+static void SteamAPI_UnregisterCallResult_(CPU *c)
+{
+    uint64_t cb = A(0), id = A(1);
+    pthread_mutex_lock(&g_call_mu);
+    for (int i = 0; i < MAX_STEAM_CALLS; i++) {
+        if (g_callres[i].cb_ptr == cb && (!id || g_callres[i].call_id == id)) {
+            g_callres[i].cb_ptr = 0; g_callres[i].call_id = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_call_mu);
+    RETV();
+}
+
+static void SteamAPI_RunCallbacks_(CPU *c)
+{
+    for (;;) {
+        uint64_t cb = 0, id = 0;
+        uint8_t payload[32] = {0};
+        int found = 0;
+        pthread_mutex_lock(&g_call_mu);
+        for (int i = 0; i < MAX_STEAM_CALLS; i++) {
+            if (g_callres[i].cb_ptr && g_callres[i].call_id) {
+                cb = g_callres[i].cb_ptr;
+                id = g_callres[i].call_id;
+                g_callres[i].cb_ptr = 0;
+                g_callres[i].call_id = 0;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_call_mu);
+        if (!cb) break;
+        found = apicall_fill_result(id, payload, sizeof payload);
+        if (found) {
+            uint64_t vt = rd64(cb);
+            /* MSVC reverses overloaded virtual Run() in CCallbackBase vtable:
+             * vtable[0] = Run(void *pvParam, bool bIOFailure, SteamAPICall_t hSteamAPICall) */
+            uint64_t run_fn = vt ? rd64(vt) : 0;
+            if (run_fn) {
+                w64_log("[steam] firing CallResult id=%llu kind=%d cb=%#llx fn=%#llx",
+                        (unsigned long long)id, found, (unsigned long long)cb, (unsigned long long)run_fn);
+                w64_call(c, run_fn, 4, cb, (uint64_t)(uintptr_t)payload, 0, id);
+            }
+        }
+    }
+    RETV();
+}
 static void SteamGameServer_RunCallbacks_(CPU *c) { RETV(); }
 static void SteamGameServer_GetHSteamUser_(CPU *c) { RET(0); }
 static void SteamGameServer_Shutdown_(CPU *c) { RETV(); }
@@ -127,6 +255,15 @@ static void method(CPU *c)
         else if (k == 4) r = (uintptr_t)"US";
         else if (k == 7) r = 255;
         else if (k == 8) r = 883710;                          /* Resident Evil 2 Steam AppID */
+        else if (k == 10) { /* IsAPICallCompleted(hSteamAPICall, pbFailed) */
+            if (A(2)) wr8(A(2), 0);
+            r = (A(1) != 0) ? 1 : 0;
+        }
+        else if (k == 11) r = 0; /* GetAPICallFailureReason */
+        else if (k == 12) { /* GetAPICallResult(hSteamAPICall, pCallback, cubCallback, iCallbackExpected, pbFailed) */
+            if (A(5)) wr8(A(5), 0);
+            r = (A(2) && apicall_fill_result(A(1), AP(2), AU(3))) ? 1 : 0;
+        }
         else if (k == 21) r = (uintptr_t)"english";
     } else if (!strncmp(ifn, "STEAMAPPS_INTERFACE_VERSION", 27) || !strncmp(ifn, "SteamApps", 9)) {
         if (k == 0 || k == 6 || k == 7) r = 1;                /* BIsSubscribed, BIsSubscribedApp, BIsDlcInstalled */
@@ -165,6 +302,70 @@ static void method(CPU *c)
                     w64_log("[steam] RemoteStorage FileRead(%s, %d B) -> %llu", fn, sz, (unsigned long long)r);
                 }
             }
+        } else if (k == 2) { /* FileWriteAsync(pchFile, pvData, cubData) -> SteamAPICall_t */
+            const char *fn = A(1) ? AS(1) : NULL;
+            const void *buf = AP(2);
+            uint32_t sz = AU(3);
+            int32_t er = 2; /* k_EResultFail */
+            if (fn && (buf || sz == 0)) {
+                steam_save_path(fn, sp, sizeof sp);
+                char tmp[1300];
+                snprintf(tmp, sizeof tmp, "%s.tmp", sp);
+                FILE *fp = fopen(tmp, "wb");
+                if (fp) {
+                    size_t wn = sz > 0 ? fwrite(buf, 1, sz, fp) : 0;
+                    fclose(fp);
+                    if (wn == sz && rename(tmp, sp) == 0) er = 1; /* k_EResultOK */
+                    else unlink(tmp);
+                }
+            }
+            r = apicall_add(1, er, 0, sz, NULL);
+            w64_log("[steam] RemoteStorage FileWriteAsync(%s, %u B) -> call=%llu res=%d",
+                    fn ? fn : "(null)", sz, (unsigned long long)r, er);
+        } else if (k == 3) { /* FileReadAsync(pchFile, nOffset, cubToRead) -> SteamAPICall_t */
+            const char *fn = A(1) ? AS(1) : NULL;
+            uint32_t off = AU(2), sz = AU(3);
+            int32_t er = 9; /* k_EResultFileNotFound */
+            uint32_t got = 0;
+            uint8_t *rbuf = NULL;
+            if (fn) {
+                steam_save_path(fn, sp, sizeof sp);
+                FILE *fp = fopen(sp, "rb");
+                if (fp) {
+                    if (fseek(fp, (long)off, SEEK_SET) == 0 && sz > 0) {
+                        rbuf = (uint8_t *)malloc(sz);
+                        if (rbuf) {
+                            got = (uint32_t)fread(rbuf, 1, sz, fp);
+                            er = 1; /* k_EResultOK */
+                        }
+                    } else if (sz == 0) {
+                        er = 1;
+                    }
+                    fclose(fp);
+                }
+            }
+            r = apicall_add(2, er, off, got, rbuf);
+            w64_log("[steam] RemoteStorage FileReadAsync(%s, off=%u, req=%u) -> call=%llu got=%u res=%d",
+                    fn ? fn : "(null)", off, sz, (unsigned long long)r, got, er);
+        } else if (k == 4) { /* FileReadAsyncComplete(hReadCall, pvBuffer, cubToRead) -> bool */
+            uint64_t cid = A(1);
+            void *dst = AP(2);
+            uint32_t cap = AU(3);
+            pthread_mutex_lock(&g_call_mu);
+            for (int i = 0; i < MAX_STEAM_CALLS; i++) {
+                if (g_apicalls[i].call_id == cid && g_apicalls[i].kind == 2) {
+                    uint32_t cp = g_apicalls[i].cub_read < cap ? g_apicalls[i].cub_read : cap;
+                    if (dst && g_apicalls[i].read_buf && cp > 0) memcpy(dst, g_apicalls[i].read_buf, cp);
+                    free(g_apicalls[i].read_buf);
+                    g_apicalls[i].read_buf = NULL;
+                    g_apicalls[i].call_id = 0;
+                    r = 1;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&g_call_mu);
+            w64_log("[steam] RemoteStorage FileReadAsyncComplete(call=%llu, cap=%u) -> %llu",
+                    (unsigned long long)cid, cap, (unsigned long long)r);
         } else if (k == 5) { /* FileForget */
             r = 1;
         } else if (k == 6) { /* FileDelete */

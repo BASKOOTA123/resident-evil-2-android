@@ -14,8 +14,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-const CACHE_MAGIC: &[u8; 8] = b"RE2JIT01";
-const CACHE_VERSION: u32 = 1;
+const CACHE_MAGIC: &[u8; 8] = b"RE2JIT03";
+const CACHE_VERSION: u32 = 3;
 const RECORD_MAGIC: u32 = 0x5245_4331; // "REC1"
 
 pub const FLAG_EH: u32 = 4;
@@ -48,6 +48,18 @@ impl DiskCache {
             "other"
         };
         let path = dir.join(format!("re2jit-v{CACHE_VERSION}-{arch}-{pe_sha16}.bin"));
+        // Remove stale older-version cache files so upgrades don't leave hundreds of MB behind.
+        if let Ok(entries) = fs::read_dir(&dir) {
+            let keep = path.file_name().map(|s| s.to_os_string());
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if let Some(s) = name.to_str() {
+                    if s.starts_with("re2jit-v") && s.ends_with(".bin") && Some(&name) != keep.as_ref() {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
 
         let mut loaded = 0usize;
         let mut valid_len = 0u64;

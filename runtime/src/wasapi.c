@@ -23,6 +23,7 @@ void w64_sem_release(uint64_t h);
 __attribute__((weak)) int w64_audio_sink_open(int rate, int channels) { (void)rate; (void)channels; return -1; }
 __attribute__((weak)) void w64_audio_sink_write(const float *frames, int n) { (void)frames; (void)n; }
 __attribute__((weak)) int w64_audio_sink_queued(void) { return 0; }
+__attribute__((weak)) int w64_audio_sink_dev_frames(void) { return 512; }
 
 #define S_OK_ 0u
 #define E_NOINTERFACE_ 0x80004002u
@@ -357,8 +358,11 @@ static void *pump_thread(void *arg)
     for (;;) {
         next.tv_nsec += 10000000;
         if (next.tv_nsec >= 1000000000) { next.tv_nsec -= 1000000000; next.tv_sec++; }
-        /* with a sink, keep ~40 ms queued there instead of following the clock blindly */
-        if (have_sink && w64_audio_sink_queued() > (int)(cl->period_frames * 4)) {
+        /* Adaptive queue cap: at least 4 periods (40 ms) and 3x device callback burst */
+        int dev_f = w64_audio_sink_dev_frames();
+        int q_cap = (int)(cl->period_frames * 4);
+        if (dev_f * 3 > q_cap) q_cap = dev_f * 3;
+        if (have_sink && w64_audio_sink_queued() > q_cap) {
             clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
             continue;
         }

@@ -27,6 +27,7 @@
         </activity>
         <activity
             android:name=".Re2Activity"
+            android:process=":game"
             android:exported="false"
             android:launchMode="singleTask"
             android:screenOrientation="sensorLandscape"

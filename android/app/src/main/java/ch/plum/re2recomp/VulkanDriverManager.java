@@ -154,14 +154,15 @@ final class VulkanDriverManager {
                 if (metaJson != null) {
                     JSONObject mj = new JSONObject(metaJson);
                     String n = mj.optString("name", "");
-                    String l = mj.optString("libraryName", "");
+                    String l = new File(mj.optString("libraryName", "").replace('\\', '/')).getName();
                     if (!n.isEmpty()) niceName = n;
                     if (!l.isEmpty() && new File(dest, l).isFile()) libName = l;
                 }
                 if (libName == null) libName = firstSo;
             }
 
-            if (libName == null || !new File(dest, libName).isFile()) {
+            File soFile = libName != null ? new File(dest, libName) : null;
+            if (soFile == null || !isArm64Elf(soFile)) {
                 throw new Exception(ctx.getString(R.string.drv_import_no_so));
             }
             JSONObject info = new JSONObject();
@@ -174,6 +175,19 @@ final class VulkanDriverManager {
         } catch (Exception e) {
             deleteRec(dest);
             throw e;
+        }
+    }
+
+    private static boolean isArm64Elf(File f) {
+        if (!f.isFile() || f.length() < 20) return false;
+        try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+            byte[] hdr = new byte[20];
+            if (in.read(hdr) < 20) return false;
+            int machine = (hdr[18] & 0xFF) | ((hdr[19] & 0xFF) << 8);
+            return hdr[0] == 0x7F && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F'
+                    && hdr[4] == 2 && hdr[5] == 1 && machine == 183;
+        } catch (Exception e) {
+            return false;
         }
     }
 }

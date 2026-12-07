@@ -164,11 +164,21 @@ static void D3D11CreateDevice_(CPU *c)
 {
     /* (pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion,
      *  ppDevice, pFeatureLevel, ppImmediateContext) */
+    if (AU(3) & 0x800u /* D3D11_CREATE_DEVICE_VIDEO_SUPPORT */) {
+        if (AP(7)) *(void **)AP(7) = NULL;
+        if (AP(9)) *(void **)AP(9) = NULL;
+        w64_log("[d3d11] D3D11CreateDevice(flags=0x%x VIDEO_SUPPORT) -> DXGI_ERROR_UNSUPPORTED", AU(3));
+        RET(0x887A0004u);
+    }
     int32_t hr = hp_d3d11_create_device(AP(0), AU(1), AU(3), AP(4), AU(5), AU(6), (void **)AP(7), AP(8), (void **)AP(9));
-    /* who creates devices (Unity creates more than one): the first module return addresses */
+    /* who creates devices (Unity creates more than one): stay strictly below TEB StackBase */
+    extern __thread uint8_t *w64_teb;
+    uint64_t stack_top = w64_teb ? rd64((uint64_t)(uintptr_t)w64_teb + 8) : (c->rsp + 0x200);
+    uint64_t scan_end = c->rsp + 0x1000;
+    if (stack_top > c->rsp && stack_top < scan_end) scan_end = stack_top;
     char who[256]; int n = 0, k = 0;
     who[0] = 0;
-    for (uint64_t p = c->rsp; k < 8 && p < c->rsp + 0x4000; p += 8) {
+    for (uint64_t p = c->rsp; k < 8 && p + 8 <= scan_end; p += 8) {
         uint64_t v = rd64(p);
         w64_module_t *m = w64_module_by_va(v);
         if (m && v > m->base + 0x1000) { n += snprintf(who + n, sizeof who - (size_t)n, " %#llx", (unsigned long long)v); k++; }

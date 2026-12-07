@@ -206,15 +206,15 @@ fn compute_function_usage(
     }
 }
 
-/// Match Expert AOT `engine/native_tier64.h:26-42`: ordinary scalar loads/stores use plain
-/// `LDR`/`STR` (`__ATOMIC_RELAXED`), with full `SeqCst` barriers on `LOCK`/XCHG/fences.
-/// Set `SE64_JIT_STRICT_TSO=1` to opt into strict per-access `LDAR`/`STLR` A/B profiling.
+/// On ARM64 (weak memory model), RE Engine's lock-free `via::threading` job queues and
+/// producer/consumer flags rely on x86-64 TSO (`MOV` load=Acquire, store=Release).
+/// Default ON on `aarch64`; set `SE64_JIT_STRICT_TSO=0` to opt out for A/B profiling.
 fn strict_arm_tso_enabled() -> bool {
     static STRICT: OnceLock<bool> = OnceLock::new();
     *STRICT.get_or_init(|| {
         std::env::var("SE64_JIT_STRICT_TSO")
-            .map(|v| v == "1")
-            .unwrap_or(false)
+            .map(|v| v != "0")
+            .unwrap_or(cfg!(target_arch = "aarch64"))
     })
 }
 
@@ -926,7 +926,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
     #[inline]
     fn is_stack_or_rip(ins: &Instruction) -> bool {
-        matches!(ins.memory_base(), Register::RSP | Register::RBP | Register::RIP)
+        // Only RSP-relative stack slots are thread-private; MSVC /O2 uses RBP as a
+        // general-purpose callee-saved pointer for heap objects/locks, and RIP-relative
+        // globals (.data/.bss) can be shared across threads and need ARM64 TSO ordering.
+        matches!(ins.memory_base(), Register::RSP)
     }
 
     pub(crate) fn mem_load(&mut self, addr: Value, size: u32) -> Value {
@@ -1495,7 +1498,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             Mnemonic::Nop | Mnemonic::Fnop | Mnemonic::Prefetcht0 | Mnemonic::Prefetcht1
             | Mnemonic::Prefetcht2 | Mnemonic::Prefetchnta | Mnemonic::Prefetchw
             | Mnemonic::Pause | Mnemonic::Lfence | Mnemonic::Sfence | Mnemonic::Mfence => {
-                if matches!(m, Mnemonic::Mfence | Mnemonic::Sfence | Mnemonic::Lfence) {
+                if matches!(m, Mnemonic::Pause | Mnemonic::Mfence | Mnemonic::Sfence | Mnemonic::Lfence) {
                     self.b.ins().fence();
                 }
                 return Ok(false);
