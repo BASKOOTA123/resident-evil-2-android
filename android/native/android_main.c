@@ -514,15 +514,20 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
         sigaction(SIGABRT, &sa, NULL);
     }
     if (!getenv("DXVK_CONFIG_FILE")) {
+        const char *fe0 = getenv("W64_FPS_CAP");
+        int fcap0 = (fe0 && atoi(fe0) == 30) ? 30 : 60;
         char confp[1200];
         snprintf(confp, sizeof confp, "%s/dxvk.conf", w64_userdir);
         FILE *cf = fopen(confp, "w");
         if (cf) {
-            fputs(
+            fprintf(cf,
                 "d3d11.disableMsaa = True\n"
                 "d3d11.relaxedBarriers = True\n"
                 "d3d11.floatControls = False\n"
-                "dxgi.maxFrameLatency = 3\n", cf);
+                "dxvk.numCompilerThreads = %d\n"
+                "dxgi.maxFrameLatency = %d\n",
+                (fcap0 <= 30) ? 2 : 3,
+                (fcap0 <= 30) ? 2 : 3);
             fclose(cf);
             setenv("DXVK_CONFIG_FILE", confp, 0);
         }

@@ -638,17 +638,25 @@ static void pace_frame_if_capped() {
         return;
     }
     if (now < next_ns) {
-        if (next_ns - now > 600000ull) {
-            uint64_t wake = next_ns - 400000ull;
+        if (cap <= 30) {
+            /* Zero-spin sleep at 30 FPS: avoids waking CPU cores into max-clock busy loops. */
             struct timespec ts;
-            ts.tv_sec = (time_t)(wake / 1000000000ull);
-            ts.tv_nsec = (long)(wake % 1000000000ull);
+            ts.tv_sec = (time_t)(next_ns / 1000000000ull);
+            ts.tv_nsec = (long)(next_ns % 1000000000ull);
             clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr);
-        }
-        while ((now = mono_ns()) < next_ns) {
+        } else {
+            if (next_ns - now > 250000ull) {
+                uint64_t wake = next_ns - 150000ull;
+                struct timespec ts;
+                ts.tv_sec = (time_t)(wake / 1000000000ull);
+                ts.tv_nsec = (long)(wake % 1000000000ull);
+                clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr);
+            }
+            while ((now = mono_ns()) < next_ns) {
 #if defined(__aarch64__)
-            __asm__ __volatile__("yield" ::: "memory");
+                __asm__ __volatile__("yield" ::: "memory");
 #endif
+            }
         }
     }
     next_ns += period_ns;

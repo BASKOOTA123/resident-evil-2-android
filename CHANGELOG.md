@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.5 (Thermal & Power Efficiency Update · 4-Core 30 FPS Cap · Adaptive Yield Backoff · Zero-Spin 30 FPS Pacer)
+- **Mobile Thermal CPU Cap for All-Big Oryon & Flagship SoCs (`runtime/src/k32_misc.c`):**
+  - On all-big 8-core SoCs where every core exceeds 50% capacity (e.g. **Snapdragon 8 Elite / 8 Elite Gen 5** Oryon) and on big.LITTLE SoCs with `> 4` perf cores (SD 8 Gen 2/3), `w64_reported_cpus()` now caps reported CPUs to **`4` at 30 FPS** (and **`6` at 60 FPS**), preventing RE Engine from spawning 8 full-clock job workers and driving sustained all-core thermal boost. (`W64_MAX_CPUS` still overrides manually.)
+- **Adaptive Idle Backoff for `Sleep(0)` / `SleepEx(0)` / `SwitchToThread()` & Leaner Wait Spins (`runtime/src/k32_sync.c`):**
+  - Replaced raw `sched_yield()` busy-spin loops (which return in `< 1 µs` on Linux/Android and keep cores pinned at max boost clocks) with a per-thread adaptive backoff: first 4 consecutive yields remain zero-latency `sched_yield()`, then escalate to `100–300 µs` `nanosleep()` so Android EAS drops CPU frequencies and enters idle C-states cleanly.
+  - Reduced pre-futex userspace spin counts in `sem_wait_fast()` / `event_wait_fast()` (`512/256 → 64/32`) at 30 FPS.
+- **Zero-Spin 30 FPS Frame Pacer, 60 Hz Display Hint & Lean DXVK Threads (`gfx/hp_d3d11.cpp`, `Re2Activity.java`, `android_main.c`):**
+  - Eliminated the `400 µs` per-frame `mono_ns()` busy-spin tail at `<= 30 FPS` (pure `clock_nanosleep(TIMER_ABSTIME)`) and trimmed the 60 FPS tail to `150 µs`.
+  - Request `preferredRefreshRate = 60f` (exact 2× integer divider) when `fpsCap <= 30` so 120 Hz OLED phones do not reject `30 Hz` and fall back to 120 Hz.
+  - Configured `dxvk.numCompilerThreads = 2` and `dxgi.maxFrameLatency = 2` at 30 FPS (`3` / `3` at 60 FPS) instead of spawning 6–8 DXVK compiler threads on 8-core SoCs.
+- **Hardware-Verified Before/After on Galaxy Tab S8 Ultra (Snapdragon 8 Gen 1 · 1080p Balanced · 30 FPS):**
+  - Big Gold core clocks dropped **`2496 / 2496 / 2419 MHz → 1440 / 1209 / 1440 MHz` (`-42%` to `-52%`)**, background worker peak dropped **`76.9% → 15.6%`**, main render thread CPU time dropped **`-23%`** (`10.15 s → 7.82 s`), while holding smooth `29.5–30.0 fps` with `0/1000` AAudio underruns.
+
 ## 0.3.4 (117–119 MB `re2.exe` Locale Crash Fix · XAudio2.9 Wwise Callbacks · Right Analog Stick · First-Boot JIT Progress)
 - **Fixed `v0.3.3` Startup Crash on ~117–119 MB DX11 Non-RT `re2.exe` Builds (`runtime/src/ue5_compat.c`, Issues `#2`, `#4`, `#5`, `#8`, `#9`, `#11`, `#13`, `#15`):**
   - Fixed `msvcp_ret_sret_loc_()` to populate **both** `sr + 0x00` and `sr + 0x08` (`std::locale::_Ptr` in MSVC x64 ABI), eliminating the `SIGSEGV (addr=0x30e800000002d9)` crash at `??Bid@locale@std@@QEAA_KXZ` (`rip 0x1400481e8`).

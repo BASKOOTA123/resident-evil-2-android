@@ -185,7 +185,8 @@ public class Re2Activity extends SDLActivity {
         nativeSetenv("W64_GFX_PRESET", preset);
         nativeSetenv("W64_FPS_CAP", String.valueOf(fpsCap));
         android.view.WindowManager.LayoutParams lp = getWindow().getAttributes();
-        lp.preferredRefreshRate = (float) fpsCap;
+        /* Most 120 Hz OLED panels reject 30 Hz and fall back to 120 Hz; request 60 Hz (exact 2x divider) for 30 FPS. */
+        lp.preferredRefreshRate = (fpsCap <= 30) ? 60f : (float) fpsCap;
         getWindow().setAttributes(lp);
 
         /* Vulkan driver selection (Auto / Bundled Turnip / System / Custom .zip/.so) */

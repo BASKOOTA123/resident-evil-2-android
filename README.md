@@ -43,10 +43,10 @@ Measured on real Android ARM64 hardware during live 3D Gas Station & MIZOIL flas
 | **Galaxy Tab S8 Ultra** (SD 8 Gen 1 · Adreno 730 · Turnip 26) | **720p Low** (`1280×800`) | **30.0 fps locked** *(1,200/1,200)* | `33.3 / 33.7–34.3 ms` | `75–77%` @ `599–791 MHz` | `thermal_pwrlevel=0` (also `30.0 fps` @ `492 MHz` `pwrlevel=6`) | `3.48 GB` / `2.90 GB` |
 
 **Why it stays cool & sustained on mobile SoCs:**
-- **Big.LITTLE Performance-Core Reporting (`w64_reported_cpus()`):** Exposes performance cores (`4/8` on SD 8 Gen 1, `8/8` Oryon on SD 8 Elite), cutting RE Engine thread thrashing and kernel `sys` CPU from `273% → 96%` while lifting idle CPU headroom `33% → 367%`.
+- **Mobile Thermal CPU Cap (`v0.3.5`, `w64_reported_cpus()`):** Exposes **`4` CPUs at 30 FPS** (and max `6` at 60 FPS on all-big 8-core Oryon SoCs like Snapdragon 8 Elite / Gen 5, `4/8` on SD 8 Gen 1), preventing 8-worker all-core boost while cutting kernel `sys` CPU from `273% → 96%`.
+- **Adaptive `Sleep(0)` Idle Backoff & Zero-Spin 30 FPS Pacer (`v0.3.5`):** Replaces tight `sched_yield()` busy-spins with `100–300 µs` backoff + zero-spin `clock_nanosleep` at 30 FPS (`dxvk.numCompilerThreads = 2`, `60 Hz` display hint), cutting big-core clocks from **`2496 MHz → 1209–1440 MHz` (`-42%` to `-52%`)** on Galaxy Tab S8 Ultra.
 - **Zero-Syscall `_setjmp`/`_longjmp` & Lock-Free Futex Sync (`v0.3.2`):** Avoids Bionic's `SYS_rt_sigprocmask` syscall on every Win64 C++ EH entry and fiber switch, cutting kernel `sys` CPU by another `-79%` (`224% → 145%`) and tripling idle CPU headroom (`86% → 248%`).
 - **Mobile TBDR & Render-Pass-Aware Flush (`HP_DXVK_RP_SAFE_FLUSH=1`):** Eliminates mid-pass GMEM tile splits (`rps: 88 → 51–62`, color loads `64 → 29–36`, depth loads `46 → 19–25`, fullscreen `LOAD_OP_DONT_CARE` `1 → 14–15`/frame), cutting DDR bandwidth and GPU power draw (`-41%` GPU frame time at 900p Balanced vs `v0.3.1`).
-- **Single-Source Precision FPS Pacer (`30/60 FPS`):** Monotonic `clock_nanosleep` pacer prevents 150–340 fps menu thermal runaway on 120 Hz `MAILBOX` displays.
 
 See [port/RECOMP_STATUS.md](port/RECOMP_STATUS.md) for the full verification ledger.
 

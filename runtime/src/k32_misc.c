@@ -358,9 +358,25 @@ int w64_reported_cpus(void)
             if (vals[i] * 100ull >= max_v * (uint64_t)thresh_pct) perf++;
         }
         if (perf >= 4 && perf < (int)online) {
+            const char *fe = getenv("W64_FPS_CAP");
+            int fcap = (fe && *fe) ? atoi(fe) : 0;
+            if (fcap > 0 && fcap <= 30 && perf > 4) perf = 4;
             cached = perf;
-            w64_log("[cpu] reporting %d/%ld logical CPUs (big.LITTLE perf cores >=%d%% of %llu)",
-                    cached, online, thresh_pct, (unsigned long long)max_v);
+            w64_log("[cpu] reporting %d/%ld logical CPUs (big.LITTLE perf cores >=%d%% of %llu, fps=%d)",
+                    cached, online, thresh_pct, (unsigned long long)max_v, fcap);
+            return cached;
+        }
+    }
+    /* On all-big Oryon/flagship SoCs (e.g. Snapdragon 8 Elite / Gen 5 where all 8 cores exceed 50%
+     * capacity), cap reported CPUs to prevent RE Engine from spinning 8 full-clock worker threads
+     * and driving sustained thermal throttling: 4 CPUs at 30 FPS, max 6 CPUs at 60 FPS. */
+    {
+        const char *fe = getenv("W64_FPS_CAP");
+        int fcap = (fe && *fe) ? atoi(fe) : 0;
+        int cap = (fcap > 0 && fcap <= 30) ? 4 : 6;
+        if ((int)online > cap) {
+            cached = cap;
+            w64_log("[cpu] reporting %d/%ld logical CPUs (mobile thermal cap, fps=%d)", cached, online, fcap);
             return cached;
         }
     }

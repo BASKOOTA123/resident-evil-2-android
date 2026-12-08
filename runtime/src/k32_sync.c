@@ -923,9 +923,22 @@ static inline int32_t sem_post_fast(wobj_t *o, int32_t add)
     return prev;
 }
 
+static inline int w64_low_power_mode(void)
+{
+    static int cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        const char *fe = getenv("W64_FPS_CAP");
+        int fcap = (fe && *fe) ? atoi(fe) : 0;
+        cached = (fcap > 0 && fcap <= 30) ? 1 : 0;
+    }
+    return cached;
+}
+
 static inline uint32_t sem_wait_fast(wobj_t *x, uint32_t ms)
 {
-    int max_spin = (atomic_load_explicit(&x->waiters, memory_order_relaxed) == 0) ? 512 : 64;
+    int lp = w64_low_power_mode();
+    int max_spin = (atomic_load_explicit(&x->waiters, memory_order_relaxed) == 0)
+                 ? (lp ? 64 : 512) : (lp ? 16 : 64);
     for (int spin = 0; ; spin++) {
         int32_t v = atomic_load_explicit(&x->count, memory_order_acquire);
         while (v > 0) {
@@ -994,7 +1007,9 @@ static inline void event_reset_fast(wobj_t *o)
 }
 static inline uint32_t event_wait_fast(wobj_t *x, uint32_t ms)
 {
-    int max_spin = (atomic_load_explicit(&x->waiters, memory_order_relaxed) == 0) ? 256 : 32;
+    int lp = w64_low_power_mode();
+    int max_spin = (atomic_load_explicit(&x->waiters, memory_order_relaxed) == 0)
+                 ? (lp ? 32 : 256) : (lp ? 8 : 32);
     for (int spin = 0; ; spin++) {
         if (event_try_take(x)) return WAIT_OBJECT_0;
         if (ms == 0) return WAIT_TIMEOUT;
@@ -1631,10 +1646,32 @@ static void SetThreadPriority_(CPU *c)
     if (ktid > 0) setpriority(PRIO_PROCESS, (id_t)ktid, nice_val);
     RET(1);
 }
+/* Adaptive yield backoff for Sleep(0) / SwitchToThread(): Linux sched_yield() returns in <1 us
+ * when no other runnable task shares the core, pinning mobile Oryon/Gold cores at 100% boost clocks.
+ * First 4 consecutive yields stay zero-latency; sustained polling backs off to 100-300 us nanosleep
+ * so Android EAS can drop CPU frequency and enter idle C-states cleanly. */
+static void w64_yield_backoff(void)
+{
+    static _Thread_local uint64_t tl_last_ns = 0;
+    static _Thread_local int tl_streak = 0;
+    uint64_t now = w64_now_ns();
+    if (now - tl_last_ns < 2000000ull) {
+        if (tl_streak < 32) tl_streak++;
+    } else {
+        tl_streak = 0;
+    }
+    tl_last_ns = now;
+    if (tl_streak < 4) {
+        sched_yield();
+    } else {
+        struct timespec ts = { 0, (tl_streak < 16) ? 100000L : 300000L };
+        nanosleep(&ts, NULL);
+    }
+}
 static void Sleep_(CPU *c)
 {
     uint32_t ms = AU(0);
-    if (ms == 0) sched_yield(); else usleep((useconds_t)ms * 1000);
+    if (ms == 0) w64_yield_backoff(); else usleep((useconds_t)ms * 1000);
     RETV();
 }
 
@@ -1706,8 +1743,8 @@ static void InterlockedFlushSList_(CPU *c)
 static void QueryDepthSList_(CPU *c) { RET(rd16(A(0) + 8)); }
 
 /* ------------------------------------------------------------------ more waiting */
-static void SleepEx_(CPU *c) { uint32_t ms = AU(0); if (ms == INFINITE_) for (;;) sleep(1000); usleep(ms ? ms * 1000u : 0); if (!ms) sched_yield(); RET(0); }
-static void SwitchToThread_(CPU *c) { sched_yield(); RET(1); }
+static void SleepEx_(CPU *c) { uint32_t ms = AU(0); if (ms == INFINITE_) for (;;) sleep(1000); if (ms == 0) w64_yield_backoff(); else usleep((useconds_t)ms * 1000u); RET(0); }
+static void SwitchToThread_(CPU *c) { w64_yield_backoff(); RET(1); }
 static void WaitForMultipleObjectsEx_(CPU *c)
 {
     uint32_t n = AU(0);

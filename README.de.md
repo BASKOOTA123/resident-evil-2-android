@@ -43,10 +43,10 @@ Gemessen auf echter Android-ARM64-Hardware im 3D-Tankstellen- & MIZOIL-Taschenla
 | **Galaxy Tab S8 Ultra** (SD 8 Gen 1 · Adreno 730 · Turnip 26) | **720p Niedrig** (`1280×800`) | **30,0 fps gelockt** *(1.200/1.200)* | `33,3 / 33,7–34,3 ms` | `75–77%` @ `599–791 MHz` | `thermal_pwrlevel=0` (auch `30,0 fps` @ `492 MHz` `pwrlevel=6`) | `3,48 GB` / `2,90 GB` |
 
 **Warum Thermik & Effizienz auf Mobil-SoCs stabil bleiben:**
-- **Big.LITTLE-Performance-Core-Erkennung (`w64_reported_cpus()`):** Meldet Performance-Kerne (`4/8` auf SD 8 Gen 1, `8/8` Oryon auf SD 8 Elite), senkt RE-Engine-Thread-Thrashing und Kernel-`sys`-CPU von `273% → 96%` und hebt die Idle-Reserve von `33% → 367%`.
+- **Mobiles Thermal-CPU-Limit (`v0.3.5`, `w64_reported_cpus()`):** Meldet **`4` CPUs bei 30 FPS** (und max. `6` bei 60 FPS auf All-Big-8-Kern-Oryon-SoCs wie Snapdragon 8 Elite / Gen 5, `4/8` auf SD 8 Gen 1) — verhindert 8-Worker-All-Core-Boost und senkt Kernel-`sys`-CPU von `273% → 96%`.
+- **Adaptiver `Sleep(0)`-Idle-Backoff & Zero-Spin 30-FPS-Pacer (`v0.3.5`):** Ersetzt enge `sched_yield()`-Busy-Spins durch `100–300 µs` Backoff + Zero-Spin-`clock_nanosleep` bei 30 FPS (`dxvk.numCompilerThreads = 2`, `60 Hz` Display-Hint) — senkt die Big-Core-Taktraten auf dem Galaxy Tab S8 Ultra von **`2496 MHz → 1209–1440 MHz` (`-42%` bis `-52%`)**.
 - **Zero-Syscall-`_setjmp`/`_longjmp` & Lock-Free-Futex-Sync (`v0.3.2`):** Vermeidet Bionics `SYS_rt_sigprocmask`-Syscall bei jedem Win64-C++-EH-Eintritt und Fiber-Wechsel (`-79%` Kernel-`sys`-CPU `224% → 145%`, `3×` mehr CPU-Idle-Headroom `86% → 248%`).
 - **Mobile-TBDR & Render-Pass-Aware Flush (`HP_DXVK_RP_SAFE_FLUSH=1`):** Verhindert Mid-Pass-GMEM-Splits (`rps: 88 → 51–62`, Color-Loads `64 → 29–36`, Depth-Loads `46 → 19–25`, Fullscreen-`LOAD_OP_DONT_CARE` `1 → 14–15`/Frame) und reduziert Speicherbandbreite sowie GPU-Abwärme (`-41%` GPU-Framezeit bei 900p Ausgewogen ggü. `v0.3.1`).
-- **Single-Source-Präzisions-FPS-Pacer (`30/60 FPS`):** Monotoner `clock_nanosleep`-Pacer verhindert 150–340-fps-Menü-Hitzespitzen auf 120-Hz-`MAILBOX`-Displays.
 
 Vollständiges Verifizierungs-Log in [port/RECOMP_STATUS.md](port/RECOMP_STATUS.md).
 
