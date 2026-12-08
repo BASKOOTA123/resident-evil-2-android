@@ -24,15 +24,37 @@ Eine Clean-Room-Rekompilierung (x86-64 → ARM64) von **Resident Evil 2 / Biohaz
 |---|---|
 | ![Grafik VRAM Menü](docs/images/android-graphics-vram.jpg) | ![Android-Launcher](docs/images/android-launcher-de.jpg) |
 
-> **Hardware-Verifizierung (`v0.3.1`):**
-> - **AYN Odin3 (Snapdragon 8 Elite · Adreno 830 · 16 GB RAM · Android 15):** **`59,7–59,8 fps`** bei **720p Niedrig**, **`58,9–59,8 fps`** bei **720p Ausgewogen** (Standard: `3 GB` High-Texturen, HBAO+, SSR, SSSS, Contact Shadows, `75–78%` GPU, `thermal=0`), **`55,6–56,4 fps`** bei **900p Ausgewogen** (`p99 19,0 ms`) und **`50,3–50,5 fps`** bei **720p Hoch** (`4 GB` Texturen, Nativ 100%).
-> - **Samsung Galaxy Tab S8 Ultra (Snapdragon 8 Gen 1 · Adreno 730 · 8 GB RAM · Android 16):** **Dauerhaft gelockte `30,0 fps`** out of the box (`720p` `1280×800` Niedrig · Interlaced · Auto **Mesa Turnip 26** Vulkan `1.4.335`) über **1.200 aufeinanderfolgende Frames** im 2+-Minuten-Tankstellen-Dauerlauf (`p50 33,3 ms / p95 33,6 ms / max 35,0 ms`, `thermal_pwrlevel=0`, `3,48 GB` PSS, `0/1000` AAudio-Aussetzer, 23,5-GB-PAK auf SD-Karte). Vollständige Benchmark-Matrix in [port/RECOMP_STATUS.md](port/RECOMP_STATUS.md).
+> **Hardware-Verifizierung (`v0.3.2`):**
+> - **AYN Odin3 (Snapdragon 8 Elite · Adreno 830 · 16 GB RAM · Android 15 · System-Vulkan):** **`59,7–59,8 fps`** bei **720p Niedrig**, **`58,9–59,8 fps`** bei **720p Ausgewogen** (Standard: `3 GB` High-Texturen, HBAO+, SSR, SSSS, Contact Shadows, `75–78%` GPU @ `1050 MHz`, `thermal_pwrlevel=0`), **`55,6–56,4 fps`** bei **900p Ausgewogen** (`p99 19,0 ms`, `thermal_pwrlevel=2`) und **`50,3–50,5 fps`** bei **720p Hoch** (`4 GB` Texturen, Nativ 100%, `thermal_pwrlevel=0`).
+> - **Samsung Galaxy Tab S8 Ultra (Snapdragon 8 Gen 1 · Adreno 730 · 8 GB RAM · Android 16 · Auto Mesa Turnip 26):** **`29,7–30,0 fps`** out of the box bei **1080p Ausgewogen** (`1920×1200` → `1920×1080`, `68%` GPU @ `734 MHz`, `3,68 GB` PSS, `0/1000` AAudio-Aussetzer im 2+-Minuten-MIZOIL-Dauerlauf), **`29,2–30,0 fps`** bei **900p Ausgewogen** selbst unter anhaltendem `599–640 MHz`-Thermal-Clamp (`-41%` GPU-Framezeit ggü. `v0.3.1`) und **dauerhaft gelockte `30,0 fps`** über 1.200 Frames bei **720p Niedrig** (`thermal_pwrlevel=0`, hält `30,0 fps` selbst bei Worst-Case-`492 MHz`-`pwrlevel=6`-Drosselung).
+
+## Performance, Thermik & Effizienz
+
+Gemessen auf echter Android-ARM64-Hardware im 3D-Tankstellen- & MIZOIL-Taschenlampen-Gameplay (23,5-GB-PAK von SD-Karte auf dem Tab S8 Ultra; interner Speicher auf Odin3; `0/1000` AAudio-Aussetzer in jedem Profil):
+
+| Gerät / SoC / Treiber | Auflösung & Preset | Dauer-FPS | Framezeit (`p50` / `p99`) | GPU-Last & Takt | Thermik-Status | RAM (PSS / RSS) |
+|---|---|---|---|---|---|---|
+| **AYN Odin3** (SD 8 Elite · Adreno 830 · System) | **720p Niedrig** (`1280×720`) | **59,7–59,8 fps** | `16,5 / 21,3 ms` | `59%` @ `1050 MHz` | `thermal_pwrlevel=0` (ungedrosselt) | — |
+| **AYN Odin3** (SD 8 Elite · Adreno 830 · System) | **720p Ausgewogen** *(Standard ≥12 GB)* | **58,9–59,8 fps** | `16,5 / 19,8–21,8 ms` | `75–78%` @ `1050 MHz` | `thermal_pwrlevel=0` (ungedrosselt) | `3,35 GB` VRAM |
+| **AYN Odin3** (SD 8 Elite · Adreno 830 · System) | **900p Ausgewogen** (`1600×896`) | **55,6–56,4 fps** | `17,7 / 19,0 ms` | `99%` @ `967 MHz` | `thermal_pwrlevel=2` (leicht) | — |
+| **AYN Odin3** (SD 8 Elite · Adreno 830 · System) | **720p Hoch** *(Nativ 100%, 4 GB Tex)* | **50,3–50,5 fps** | `19,8 / 20,5 ms` | `99%` @ `1100 MHz` | `thermal_pwrlevel=0` (ungedrosselt) | — |
+| **Galaxy Tab S8 Ultra** (SD 8 Gen 1 · Adreno 730 · Turnip 26) | **1080p Ausgewogen** *(Standard 8 GB ≥2400px)* | **29,7–30,0 fps** *(2+ Min Soak)* | `~33,3 ms` | `68%` @ `734 MHz` | Stabil (kein Thermal-Drop) | `3,68 GB` / `3,02 GB` |
+| **Galaxy Tab S8 Ultra** (SD 8 Gen 1 · Adreno 730 · Turnip 26) | **900p Ausgewogen** (`1600×1000` → `1600×900`) | **29,2–30,0 fps** | `31,4 ms` GPU-Span | `599–640 MHz` | Hält ~30 fps trotz Dauer-Clamp | — |
+| **Galaxy Tab S8 Ultra** (SD 8 Gen 1 · Adreno 730 · Turnip 26) | **720p Niedrig** (`1280×800`) | **30,0 fps gelockt** *(1.200/1.200)* | `33,3 / 33,7–34,3 ms` | `75–77%` @ `599–791 MHz` | `thermal_pwrlevel=0` (auch `30,0 fps` @ `492 MHz` `pwrlevel=6`) | `3,48 GB` / `2,90 GB` |
+
+**Warum Thermik & Effizienz auf Mobil-SoCs stabil bleiben:**
+- **Big.LITTLE-Performance-Core-Erkennung (`w64_reported_cpus()`):** Meldet Performance-Kerne (`4/8` auf SD 8 Gen 1, `8/8` Oryon auf SD 8 Elite), senkt RE-Engine-Thread-Thrashing und Kernel-`sys`-CPU von `273% → 96%` und hebt die Idle-Reserve von `33% → 367%`.
+- **Zero-Syscall-`_setjmp`/`_longjmp` & Lock-Free-Futex-Sync (`v0.3.2`):** Vermeidet Bionics `SYS_rt_sigprocmask`-Syscall bei jedem Win64-C++-EH-Eintritt und Fiber-Wechsel (`-79%` Kernel-`sys`-CPU `224% → 145%`, `3×` mehr CPU-Idle-Headroom `86% → 248%`).
+- **Mobile-TBDR & Render-Pass-Aware Flush (`HP_DXVK_RP_SAFE_FLUSH=1`):** Verhindert Mid-Pass-GMEM-Splits (`rps: 88 → 51–62`, Color-Loads `64 → 29–36`, Depth-Loads `46 → 19–25`, Fullscreen-`LOAD_OP_DONT_CARE` `1 → 14–15`/Frame) und reduziert Speicherbandbreite sowie GPU-Abwärme (`-41%` GPU-Framezeit bei 900p Ausgewogen ggü. `v0.3.1`).
+- **Single-Source-Präzisions-FPS-Pacer (`30/60 FPS`):** Monotoner `clock_nanosleep`-Pacer verhindert 150–340-fps-Menü-Hitzespitzen auf 120-Hz-`MAILBOX`-Displays.
+
+Vollständiges Verifizierungs-Log in [port/RECOMP_STATUS.md](port/RECOMP_STATUS.md).
 
 ## Architektur & Features
 - **On-Device Cranelift ARM64 Lazy JIT (`jit/`, `re2jit-v4`):** `iced-x86`-Decoder + Cranelift-`0.138`-ARM64-Backend mit automatischem Splitting für RE-Engine-Megafunktionen (`MAX_INSNS = 4096`), voller `XMM0–XMM15`-NEON-Vektorisierung, Inline-`LOCK`/Atomics, fusionierten `CMP`/`TEST`-Sprüngen, standardmäßig aktivierter ARM64-x86-TSO-Speicherordnung (`SE64_JIT_TSO=3`), Per-Thread-L1-`CodeTable`-Cache, W^X-4-MiB-Slabs, Win64-SEH, Cross-Frame-`setjmp`/`longjmp` und persistentem Disk-Cache (inkl. automatischer Bereinigung alter Cache-Versionen).
 - **Direct3D 11 → Vulkan (`gfx/dxvk/`, `gfx/hp_d3d11.cpp`):** DXVK-Native `1.9.2b` mit Mobil-TBDR-Optimierungen (`VK_ATTACHMENT_STORE_OP_NONE` für Read-Only-Depth, opakes Fullscreen-`LOAD_OP_DONT_CARE`, Subpass-Dependency-Optimierung, `NO_ROBUST`/`NO_INVPOS`, `d3d11.floatControls = False`, `d3d11.relaxedBarriers = True`, `dxgi.maxFrameLatency = 3`, monotoner `30/60-FPS`-Präzisions-Pacer, Adreno-UMA-Fallback, Mega-Compute-Guard, Zero-Copy-`ID3D11DeviceContext`-Fastpaths, `libadrenotools` mit Auto-Turnip 26 für Adreno 6xx & Legacy-Vulkan-`< 1.3`-Adreno-7xx, System-Vulkan für Adreno 7xx `>= 1.3`/8xx & Mali sowie Import eigener `.zip`/`.so`-Treiber).
 - **Win64-Runtime (`runtime/src/`):** Big.LITTLE-Performance-Core-Erkennung (`w64_reported_cpus()`), lock-free Atomic+Futex-SRW-Locks, `H_EVENT` und rekursive `CRITICAL_SECTION`, echte Per-Thread-Win32-Message-Queues (`PostThreadMessageW`), echte `re2_config.ini`-INI-Persistenz (`game_overlay/` COW mit `DirectX11`-Guard), RAM-abhängige `SetupDi`/`D3DKMT`-VRAM-Meldung (`8,00 GB` ab 12 GB / `3,00 GB` auf 8 GB), WASAPI 48 kHz Stereo-Float → SDL3 AAudio, natives XInput-Gamepad + RE2-Touch-Overlay und asynchrone Offline-Spielstände (`ISteamRemoteStorage014`) unter `Android/media/ch.plum.re2recomp/saves/`.
-- **Speicher, Presets & Lifecycle:** Automatische SD-Karten-Erkennung (`getExternalFilesDirs`) für das ~23,5 GB große `re_chunk_000.pak`, Ordner- & ZIP64-Import im zweisprachigen Launcher (EN/DE), Presets (`Niedrig / Ausgewogen / Hoch`), Skalierung (`540p / 720p / 900p / Nativ`), isolierter `:game`-Prozess für saubere Neustarts ohne Force-Stop und 1-Tap-Diagnose-Log-Kopie.
+- **Speicher, Presets & Lifecycle:** Automatische SD-Karten-Erkennung (`getExternalFilesDirs`) für das ~23,5 GB große `re_chunk_000.pak`, Ordner- & ZIP64-Import im zweisprachigen Launcher (EN/DE), Presets (`Niedrig / Ausgewogen / Hoch`), Skalierung (`540p / 720p / 900p / 1080p / Nativ`), isolierter `:game`-Prozess für saubere Neustarts ohne Force-Stop, 1-Tap-Diagnose-Log-Kopie sowie **Log für GitHub exportieren** via Android SAF (`ACTION_CREATE_DOCUMENT`).
 
 ## Benötigte PC-Dateien
 Wähle in Steam den Beta-Branch **`dx11_non-rt`** (DirectX 11 ohne Raytracing) und importiere den PC-Ordner mit mindestens:
