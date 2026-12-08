@@ -57,6 +57,9 @@ static int g_xacv_ready;
 static xavoice_t g_voices[XA_MAX_VOICES];
 static xa2_t g_xa2;
 static int g_mixer_started;
+#define XA_MAX_ENG_CBS 8
+static uint64_t g_eng_cbs[XA_MAX_ENG_CBS];
+static int g_eng_cb_n;
 
 static void xa_cv_init(void)
 {
@@ -143,6 +146,41 @@ static uint32_t voice_avail_out_frames(const xavoice_t *v)
     return out > 65536.0 ? 65536u : (uint32_t)out;
 }
 
+static int xa_voice_cb_alive(uint64_t cb)
+{
+    int ok = 0;
+    pthread_mutex_lock(&g_xamu);
+    for (int vi = 0; vi < XA_MAX_VOICES; vi++)
+        if (g_voices[vi].used && g_voices[vi].callback == cb) { ok = 1; break; }
+    pthread_mutex_unlock(&g_xamu);
+    return ok;
+}
+static int xa_eng_cb_alive(uint64_t cb)
+{
+    int ok = 0;
+    pthread_mutex_lock(&g_xamu);
+    for (int ei = 0; ei < g_eng_cb_n; ei++)
+        if (g_eng_cbs[ei] == cb) { ok = 1; break; }
+    pthread_mutex_unlock(&g_xamu);
+    return ok;
+}
+static void xa_fire_pass_end(CPU *cb_cpu, uint64_t *pass_eng, int n_eng, uint64_t *pass_vcb, int n_pv)
+{
+    if (!cb_cpu) return;
+    for (int pi = 0; pi < n_pv; pi++) {
+        if (!xa_voice_cb_alive(pass_vcb[pi])) continue;
+        uint64_t vt = rd64(pass_vcb[pi]);
+        uint64_t fn = (vt > 0x10000) ? rd64(vt + 1 * 8) : 0; /* OnVoiceProcessingPassEnd */
+        if (fn > 0x10000) w64_call(cb_cpu, fn, 1, pass_vcb[pi]);
+    }
+    for (int ei = 0; ei < n_eng; ei++) {
+        if (!xa_eng_cb_alive(pass_eng[ei])) continue;
+        uint64_t vt = rd64(pass_eng[ei]);
+        uint64_t fn = (vt > 0x10000) ? rd64(vt + 1 * 8) : 0; /* OnProcessingPassEnd */
+        if (fn > 0x10000) w64_call(cb_cpu, fn, 1, pass_eng[ei]);
+    }
+}
+
 static void *xa_mixer_thread(void *arg)
 {
     (void)arg;
@@ -166,6 +204,9 @@ static void *xa_mixer_thread(void *arg)
     clock_gettime(CLOCK_MONOTONIC, &last_log);
     CPU *cb_cpu = NULL;
     struct { uint64_t cb, ctx; } done_cbs[64];
+    uint64_t pass_eng[XA_MAX_ENG_CBS];
+    uint64_t pass_vcb[XA_MAX_VOICES];
+    uint32_t pass_vreq[XA_MAX_VOICES];
     int was_active = 0;
 
     for (;;) {
@@ -180,6 +221,45 @@ static void *xa_mixer_thread(void *arg)
 
         int ndone = 0;
         int nframes = N;
+        int n_eng = 0, n_pv = 0;
+        pthread_mutex_lock(&g_xamu);
+        if (g_xa2.running) {
+            for (int ei = 0; ei < g_eng_cb_n && n_eng < XA_MAX_ENG_CBS; ei++)
+                if (g_eng_cbs[ei] > 0x10000) pass_eng[n_eng++] = g_eng_cbs[ei];
+            for (int vi = 0; vi < XA_MAX_VOICES; vi++) {
+                const xavoice_t *v = &g_voices[vi];
+                if (!v->used || v->kind != 1 || !v->playing || v->callback <= 0x10000) continue;
+                int bps = (v->bits_per_sample / 8) * (v->channels > 0 ? v->channels : 1);
+                if (bps <= 0) bps = 4;
+                pass_vcb[n_pv] = v->callback;
+                pass_vreq[n_pv] = (uint32_t)(N * bps);
+                n_pv++;
+            }
+        }
+        pthread_mutex_unlock(&g_xamu);
+
+        /* Fire XAudio2 processing pass start callbacks outside the mutex so Wwise/FMOD can
+         * submit source buffers synchronously on each audio quantum without deadlocking. */
+        if (n_eng > 0 || n_pv > 0) {
+            if (!cb_cpu) {
+                cb_cpu = calloc(1, sizeof(CPU));
+                if (cb_cpu) w64_thread_attach(cb_cpu);
+            }
+            if (cb_cpu) {
+                for (int ei = 0; ei < n_eng; ei++) {
+                    uint64_t vt = rd64(pass_eng[ei]);
+                    uint64_t fn = (vt > 0x10000) ? rd64(vt + 0 * 8) : 0; /* OnProcessingPassStart */
+                    if (fn > 0x10000) w64_call(cb_cpu, fn, 1, pass_eng[ei]);
+                }
+                for (int pi = 0; pi < n_pv; pi++) {
+                    if (!xa_voice_cb_alive(pass_vcb[pi])) continue;
+                    uint64_t vt = rd64(pass_vcb[pi]);
+                    uint64_t fn = (vt > 0x10000) ? rd64(vt + 0 * 8) : 0; /* OnVoiceProcessingPassStart */
+                    if (fn > 0x10000) w64_call(cb_cpu, fn, 2, pass_vcb[pi], (uint64_t)pass_vreq[pi]);
+                }
+            }
+        }
+
         pthread_mutex_lock(&g_xamu);
 
         int active_voices = 0, data_voices = 0, starved_cb = 0;
@@ -204,8 +284,9 @@ static void *xa_mixer_thread(void *arg)
             /* Never inject artificial silence blocks into SDL3 when no voice has queued data. */
             if (was_active && active_voices > 0 && sink_ok && queued == 0)
                 stat_underruns++;
-            xa_cv_wait_ms_locked(10);
+            xa_cv_wait_ms_locked((n_eng > 0 || n_pv > 0) ? 5 : 10);
             pthread_mutex_unlock(&g_xamu);
+            if (n_eng > 0 || n_pv > 0) xa_fire_pass_end(cb_cpu, pass_eng, n_eng, pass_vcb, n_pv);
             goto maybe_log;
         }
 
@@ -318,6 +399,7 @@ static void *xa_mixer_thread(void *arg)
             }
             stat_cbs += (unsigned long)ndone;
         }
+        if (n_eng > 0 || n_pv > 0) xa_fire_pass_end(cb_cpu, pass_eng, n_eng, pass_vcb, n_pv);
 
     maybe_log:;
         struct timespec now;
@@ -594,6 +676,32 @@ static void xa2_CreateMasteringVoice9_(CPU *c)
     w64_log("[xaudio2.9] CreateMasteringVoice (%d ch, %d Hz)", v->channels, v->sample_rate);
     RET(0);
 }
+static void xa2_RegisterForCallbacks_(CPU *c)
+{
+    uint64_t cb = A(1);
+    if (cb > 0x10000) {
+        pthread_mutex_lock(&g_xamu);
+        int found = 0;
+        for (int i = 0; i < g_eng_cb_n; i++) if (g_eng_cbs[i] == cb) { found = 1; break; }
+        if (!found && g_eng_cb_n < XA_MAX_ENG_CBS) g_eng_cbs[g_eng_cb_n++] = cb;
+        xa_cv_signal_locked();
+        pthread_mutex_unlock(&g_xamu);
+    }
+    RET(0);
+}
+static void xa2_UnregisterForCallbacks_(CPU *c)
+{
+    uint64_t cb = A(1);
+    pthread_mutex_lock(&g_xamu);
+    for (int i = 0; i < g_eng_cb_n; i++) {
+        if (g_eng_cbs[i] == cb) {
+            g_eng_cbs[i] = g_eng_cbs[--g_eng_cb_n];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_xamu);
+    RETV();
+}
 static void xa2_StartEngine_(CPU *c) { pthread_mutex_lock(&g_xamu); g_xa2.running = 1; xa_cv_signal_locked(); pthread_mutex_unlock(&g_xamu); xa_start_mixer(); RET(0); }
 static void xa2_StopEngine_(CPU *c) { g_xa2.running = 0; RETV(); }
 static void xa2_GetPerformanceData_(CPU *c) { if (A(1)) memset(AP(1), 0, 64); RETV(); }
@@ -609,8 +717,8 @@ static void xa2_init_vtables(void)
     g_vt_xa2[3] = w64_hostfn("IXAudio2::GetDeviceCount", xa2_GetDeviceCount_);
     g_vt_xa2[4] = w64_hostfn("IXAudio2::GetDeviceDetails", xa2_GetDeviceDetails_);
     g_vt_xa2[5] = w64_hostfn("IXAudio2::Initialize", xa2_Initialize_);
-    g_vt_xa2[6] = w64_hostfn("IXAudio2::RegisterForCallbacks", xv_ok_);
-    g_vt_xa2[7] = w64_hostfn("IXAudio2::UnregisterForCallbacks", xv_void_);
+    g_vt_xa2[6] = w64_hostfn("IXAudio2::RegisterForCallbacks", xa2_RegisterForCallbacks_);
+    g_vt_xa2[7] = w64_hostfn("IXAudio2::UnregisterForCallbacks", xa2_UnregisterForCallbacks_);
     g_vt_xa2[8] = w64_hostfn("IXAudio2::CreateSourceVoice", xa2_CreateSourceVoice_);
     g_vt_xa2[9] = w64_hostfn("IXAudio2::CreateSubmixVoice", xa2_CreateSubmixVoice_);
     g_vt_xa2[10] = w64_hostfn("IXAudio2::CreateMasteringVoice", xa2_CreateMasteringVoice_);
@@ -623,8 +731,8 @@ static void xa2_init_vtables(void)
     g_vt_xa2_9[0] = w64_hostfn("IXAudio2_9::QI", xa2_QI_);
     g_vt_xa2_9[1] = w64_hostfn("IXAudio2_9::AddRef", xa2_AddRef_);
     g_vt_xa2_9[2] = w64_hostfn("IXAudio2_9::Release", xa2_Release_);
-    g_vt_xa2_9[3] = w64_hostfn("IXAudio2_9::RegisterForCallbacks", xv_ok_);
-    g_vt_xa2_9[4] = w64_hostfn("IXAudio2_9::UnregisterForCallbacks", xv_void_);
+    g_vt_xa2_9[3] = w64_hostfn("IXAudio2_9::RegisterForCallbacks", xa2_RegisterForCallbacks_);
+    g_vt_xa2_9[4] = w64_hostfn("IXAudio2_9::UnregisterForCallbacks", xa2_UnregisterForCallbacks_);
     g_vt_xa2_9[5] = w64_hostfn("IXAudio2_9::CreateSourceVoice", xa2_CreateSourceVoice_);
     g_vt_xa2_9[6] = w64_hostfn("IXAudio2_9::CreateSubmixVoice", xa2_CreateSubmixVoice_);
     g_vt_xa2_9[7] = w64_hostfn("IXAudio2_9::CreateMasteringVoice", xa2_CreateMasteringVoice9_);

@@ -653,6 +653,9 @@ static void pace_frame_if_capped() {
     }
     next_ns += period_ns;
 }
+extern "C" uint64_t hp_native_present_count(void) {
+    return (uint64_t)__atomic_load_n(&g_frame, __ATOMIC_RELAXED);
+}
 extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t sync, uint32_t flags, const void* params) {
     static int sync_ovr = -2;
     if (sync_ovr == -2) { const char* e = getenv("HP_SYNC_INTERVAL"); sync_ovr = e && *e ? atoi(e) : -1; }

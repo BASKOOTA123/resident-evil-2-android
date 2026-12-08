@@ -206,7 +206,45 @@ static int g_msvcp_cerr_inited;
 static uint64_t g_msvcp_id_codecvt_c = 1, g_msvcp_id_codecvt_w = 2, g_msvcp_id_ctype_c = 3, g_msvcp_id_ctype_w = 4;
 static uint64_t g_msvcp_raise_handler = 0;
 static uint64_t g_msvcp_locimp[16];
+static uint64_t g_msvcp_locimp_vtbl[8];
 static uint64_t g_msvcp_facet[8];
+static uint64_t g_msvcp_facet_vtbl[8];
+static uint64_t g_msvcp_facet_vec[32];
+static uint64_t g_msvcp_locale_obj[2];
+static int g_msvcp_loc_inited;
+static void msvcp_init_locale(void)
+{
+    if (g_msvcp_loc_inited) return;
+    g_msvcp_loc_inited = 1;
+    uint64_t fn_retv = w64_hostfn("locale::noop", u_retv_);
+    uint64_t fn_ret0 = w64_hostfn("locale::ret0", u_ret0_);
+    for (int i = 0; i < 8; i++) {
+        g_msvcp_facet_vtbl[i] = fn_ret0;
+        g_msvcp_locimp_vtbl[i] = fn_ret0;
+    }
+    /* MSVC std::locale::facet vtable: [0] scalar/vector dtor, [1] _Incref, [2] _Decref */
+    g_msvcp_facet_vtbl[0] = fn_retv;
+    g_msvcp_facet_vtbl[1] = fn_retv;
+    g_msvcp_facet_vtbl[2] = fn_ret0;
+    g_msvcp_facet[0] = (uint64_t)(uintptr_t)g_msvcp_facet_vtbl;
+    g_msvcp_facet[1] = 1; /* _Refs */
+    for (int i = 0; i < 32; i++) g_msvcp_facet_vec[i] = (uint64_t)(uintptr_t)g_msvcp_facet;
+
+    /* MSVC x64 std::locale::_Locimp: +0x00 vtable, +0x08 _Refs, +0x10 _Facetvec, +0x18 _Facetcount */
+    g_msvcp_locimp_vtbl[0] = fn_retv;
+    g_msvcp_locimp_vtbl[1] = fn_retv;
+    g_msvcp_locimp_vtbl[2] = fn_ret0;
+    g_msvcp_locimp[0] = (uint64_t)(uintptr_t)g_msvcp_locimp_vtbl;
+    g_msvcp_locimp[1] = 1;
+    g_msvcp_locimp[2] = (uint64_t)(uintptr_t)g_msvcp_facet_vec;
+    g_msvcp_locimp[3] = 32;
+    g_msvcp_locimp[4] = 0x3Fu; /* _Catmask = LC_ALL */
+    g_msvcp_locimp[5] = (uint64_t)(uintptr_t)"C";
+
+    /* 16-byte std::locale wrapper: populate both +0x00 and +0x08 (_Ptr) */
+    g_msvcp_locale_obj[0] = (uint64_t)(uintptr_t)g_msvcp_locimp;
+    g_msvcp_locale_obj[1] = (uint64_t)(uintptr_t)g_msvcp_locimp;
+}
 
 static void u_ret_weof_(CPU *c) { RET(0xFFFFu); }
 static void sb_init_obj(uint64_t s);
@@ -333,7 +371,18 @@ uint64_t w64_data_import(const char *dll, const char *name)
 /* MSVCP140 iostream / streambuf / locale / manipulators (MSVC x64 ABI & sret-safe) */
 static void msvcp_ret_this_(CPU *c) { RET(A(0)); }
 static void msvcp_ret_sret_fpos_(CPU *c) { uint64_t sr = A(1); if (sr) memset((void *)(uintptr_t)sr, 0, 24); RET(sr); }
-static void msvcp_ret_sret_loc_(CPU *c) { uint64_t sr = A(1); if (sr) wr64(sr, (uint64_t)(uintptr_t)g_msvcp_locimp); RET(sr); }
+static void msvcp_ret_sret_loc_(CPU *c)
+{
+    msvcp_init_locale();
+    uint64_t sr = A(1);
+    if (sr) {
+        /* MSVC x64 std::locale has _Locbase<int> padding / _Ptr at +0x08; populate both qwords. */
+        wr64(sr, (uint64_t)(uintptr_t)g_msvcp_locimp);
+        wr64(sr + 8, (uint64_t)(uintptr_t)g_msvcp_locimp);
+    }
+    RET(sr);
+}
+static void msvcp_loc_getfacet_(CPU *c) { msvcp_init_locale(); RET((uint64_t)(uintptr_t)g_msvcp_facet); }
 static void msvcp_smanip_prec_(CPU *c)
 {
     /* void _setprecision(ios_base& ios, streamsize n) */
@@ -351,9 +400,9 @@ static void msvcp_setprecision_(CPU *c)
 }
 static void msvcp_widen_(CPU *c) { RET(A(1) & 0xFFu); }
 static void msvcp_loc_id_op_(CPU *c) { uint64_t p = A(0); uint64_t v = p ? rd64(p) : 1; if (!v && p) { static uint64_t nxt = 10; v = ++nxt; wr64(p, v); } RET(v); }
-static void msvcp_getgloballoc_(CPU *c) { RET((uint64_t)(uintptr_t)g_msvcp_locimp); }
-static void msvcp_loc_init_(CPU *c) { RET((uint64_t)(uintptr_t)g_msvcp_locimp); }
-static void msvcp_getcat_(CPU *c) { if (A(0)) wr64(A(0), (uint64_t)(uintptr_t)g_msvcp_facet); RET(1); }
+static void msvcp_getgloballoc_(CPU *c) { msvcp_init_locale(); RET((uint64_t)(uintptr_t)g_msvcp_locimp); }
+static void msvcp_loc_init_(CPU *c) { msvcp_init_locale(); RET((uint64_t)(uintptr_t)g_msvcp_locimp); }
+static void msvcp_getcat_(CPU *c) { msvcp_init_locale(); if (A(0)) wr64(A(0), (uint64_t)(uintptr_t)g_msvcp_facet); RET(1); }
 static void msvcp_yarn_assign_(CPU *c)
 {
     uint64_t self = A(0), s = A(1);
@@ -378,7 +427,8 @@ static void sb_init_obj(uint64_t s)
         wr64(s + 0x38, s + 0x28); wr64(s + 0x40, s + 0x30);
         wr32(s + 0x48, 0); wr32(s + 0x4C, 0);
         wr64(s + 0x50, s + 0x48); wr64(s + 0x58, s + 0x4C);
-        wr64(s + 0x60, (uint64_t)(uintptr_t)g_msvcp_locimp);
+        msvcp_init_locale();
+        wr64(s + 0x60, (uint64_t)(uintptr_t)g_msvcp_locale_obj);
     }
 }
 static void sb_init_(CPU *c) { sb_init_obj(A(0)); RETV(); }
@@ -557,7 +607,8 @@ static void ios_init_obj(uint64_t ios, uint64_t sb)
     wr64(ios + 0x28, 0);          /* width = 0 */
     wr64(ios + 0x30, 0);
     wr64(ios + 0x38, 0);
-    wr64(ios + 0x40, (uint64_t)(uintptr_t)g_msvcp_locimp);
+    msvcp_init_locale();
+    wr64(ios + 0x40, (uint64_t)(uintptr_t)g_msvcp_locale_obj);
     wr64(ios + 0x48, sb);
     wr64(ios + 0x50, 0);
     wr8(ios + 0x58, ' ');
@@ -570,6 +621,30 @@ static uint64_t stream_get_ios(uint64_t self)
     int32_t off = (int32_t)rd32(vbptr + 4);
     if (off < 0 || off > 0x1000) return 0;
     return self + (uint64_t)off;
+}
+static void istream_get1_(CPU *c)
+{
+    uint64_t self = A(0), ios = stream_get_ios(self), sb = ios ? rd64(ios + 0x48) : 0;
+    int ch = -1;
+    if (sb) {
+        uint64_t gp = rd64(sb + 0x38), gc = rd64(sb + 0x50);
+        if (gp && gc && (int32_t)rd32(gc) > 0 && rd64(gp)) {
+            uint64_t p = rd64(gp);
+            ch = (int)(uint8_t)rd8(p);
+            wr64(gp, p + 1);
+            wr32(gc, rd32(gc) - 1);
+        } else {
+            uint64_t vt = rd64(sb);
+            if (vt > 0x10000) {
+                uint64_t uf = rd64(vt + 7 * 8); /* uflow */
+                if (uf > 0x10000 && !W64_IS_SENTINEL(uf))
+                    ch = (int)w64_call(c, uf, 1, sb);
+            }
+        }
+    }
+    if (self) wr64(self + 8, ch == -1 ? 0 : 1);
+    if (ch == -1 && ios) wr32(ios + 0x10, rd32(ios + 0x10) | 3); /* eofbit | failbit */
+    RET((uint64_t)(int64_t)ch);
 }
 static void ios_ctor_(CPU *c) { ios_init_obj(A(0), 0); RET(A(0)); }
 static void ostream_ctor_(CPU *c)
@@ -2280,6 +2355,7 @@ static const w64_export_t ue5_compat_exports[] = {
     { "MSVCP140.dll", "?tellg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ", msvcp_ret_sret_fpos_ },
     { "MSVCP140.dll", "?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z", msvcp_ret_this_ },
     { "MSVCP140.dll", "?peek@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAHXZ", u_ret_neg1_ },
+    { "MSVCP140.dll", "?get@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAHXZ", istream_get1_ },
     { "MSVCP140.dll", "?gcount@?$basic_istream@DU?$char_traits@D@std@@@std@@QEBA_JXZ", u_ret0_ },
     { "MSVCP140.dll", "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAF@Z", msvcp_ret_this_ },
     { "MSVCP140.dll", "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAG@Z", msvcp_ret_this_ },
@@ -2323,6 +2399,7 @@ static const w64_export_t ue5_compat_exports[] = {
     { "MSVCP140.dll", "?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ", u_retv_ },
     { "MSVCP140.dll", "?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ", u_retv_ },
     { "MSVCP140.dll", "??Bid@locale@std@@QEAA_KXZ", msvcp_loc_id_op_ },
+    { "MSVCP140.dll", "?_Getfacet@locale@std@@QEBAPEBVfacet@12@_K@Z", msvcp_loc_getfacet_ },
     { "MSVCP140.dll", "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ", msvcp_getgloballoc_ },
     { "MSVCP140.dll", "?_New_Locimp@_Locimp@locale@std@@CAPEAV123@AEBV123@@Z", msvcp_getgloballoc_ },
     { "MSVCP140.dll", "?_Locimp_Addfac@_Locimp@locale@std@@CAXPEAV123@PEAVfacet@23@_K@Z", u_retv_ },

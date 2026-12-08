@@ -1,15 +1,24 @@
 package ch.plum.re2recomp;
 
 import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Process;
 import android.util.DisplayMetrics;
 import android.util.Log;
+import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.View;
 import android.view.ViewGroup;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.RelativeLayout;
+import android.widget.TextView;
 
 import org.libsdl.app.SDLActivity;
 
@@ -25,6 +34,29 @@ import java.io.InputStream;
 public class Re2Activity extends SDLActivity {
     private PadView padView;
     private String touchMode = "auto";
+    private LinearLayout bootOverlay;
+    private TextView bootTitleView, bootSubView;
+    private final Handler bootHandler = new Handler(Looper.getMainLooper());
+    private final Runnable bootPoll = new Runnable() {
+        @Override public void run() {
+            if (bootOverlay == null) return;
+            long[] st = null;
+            try { st = nativeBootStats(); } catch (Throwable ignored) { }
+            if (st != null && st.length >= 3) {
+                if (st[2] > 0) {
+                    bootOverlay.setVisibility(View.GONE);
+                    return;
+                }
+                long comp = st[0], cached = st[1];
+                if (comp > 0) {
+                    bootSubView.setText(getString(R.string.boot_jit_compiling, comp, cached));
+                } else if (cached > 0) {
+                    bootSubView.setText(getString(R.string.boot_jit_cached, cached));
+                }
+            }
+            bootHandler.postDelayed(this, 400);
+        }
+    };
 
     @Override protected String[] getLibraries() {
         return new String[] { "SDL3", "main" };
@@ -88,6 +120,7 @@ public class Re2Activity extends SDLActivity {
     static native void nativeTap(float x, float y);
     static native void nativeLook(float dx, float dy);
     static native void nativeKey(int vk, boolean down);
+    static native long[] nativeBootStats();
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -99,6 +132,47 @@ public class Re2Activity extends SDLActivity {
             padView = new PadView(this, touchMode);
             mLayout.addView(padView,
                     new RelativeLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+            /* Non-blocking first-boot JIT compilation indicator; hides automatically on first Vulkan Present */
+            bootOverlay = new LinearLayout(this);
+            bootOverlay.setOrientation(LinearLayout.HORIZONTAL);
+            bootOverlay.setGravity(Gravity.CENTER_VERTICAL);
+            bootOverlay.setClickable(false);
+            bootOverlay.setFocusable(false);
+            int padH = Math.round(18 * getResources().getDisplayMetrics().density);
+            int padV = Math.round(12 * getResources().getDisplayMetrics().density);
+            bootOverlay.setPadding(padH, padV, padH, padV);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(Color.argb(205, 14, 16, 22));
+            bg.setCornerRadius(14 * getResources().getDisplayMetrics().density);
+            bg.setStroke(2, Color.argb(120, 218, 56, 58));
+            bootOverlay.setBackground(bg);
+
+            ProgressBar spinner = new ProgressBar(this);
+            int spSize = Math.round(28 * getResources().getDisplayMetrics().density);
+            LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(spSize, spSize);
+            spLp.rightMargin = Math.round(14 * getResources().getDisplayMetrics().density);
+            bootOverlay.addView(spinner, spLp);
+
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            bootTitleView = new TextView(this);
+            bootTitleView.setText(R.string.boot_jit_title);
+            bootTitleView.setTextColor(Color.WHITE);
+            bootTitleView.setTextSize(14f);
+            bootSubView = new TextView(this);
+            bootSubView.setText(R.string.boot_jit_init);
+            bootSubView.setTextColor(Color.argb(210, 200, 205, 215));
+            bootSubView.setTextSize(12f);
+            col.addView(bootTitleView);
+            col.addView(bootSubView);
+            bootOverlay.addView(col);
+
+            RelativeLayout.LayoutParams olp = new RelativeLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            olp.addRule(RelativeLayout.CENTER_IN_PARENT);
+            mLayout.addView(bootOverlay, olp);
+            bootHandler.postDelayed(bootPoll, 500);
         }
 
         /* Accessible saves in Android/media/<pkg>/saves */
@@ -185,6 +259,7 @@ public class Re2Activity extends SDLActivity {
     }
 
     @Override protected void onDestroy() {
+        bootHandler.removeCallbacks(bootPoll);
         super.onDestroy();
         /* Clean native process teardown so relaunch never hits SDL single-window state */
         Process.killProcess(Process.myPid());

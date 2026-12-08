@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.4 (117–119 MB `re2.exe` Locale Crash Fix · XAudio2.9 Wwise Callbacks · Right Analog Stick · First-Boot JIT Progress)
+- **Fixed `v0.3.3` Startup Crash on ~117–119 MB DX11 Non-RT `re2.exe` Builds (`runtime/src/ue5_compat.c`, Issues `#2`, `#4`, `#5`, `#8`, `#9`, `#11`, `#13`, `#15`):**
+  - Fixed `msvcp_ret_sret_loc_()` to populate **both** `sr + 0x00` and `sr + 0x08` (`std::locale::_Ptr` in MSVC x64 ABI), eliminating the `SIGSEGV (addr=0x30e800000002d9)` crash at `??Bid@locale@std@@QEAA_KXZ` (`rip 0x1400481e8`).
+  - Properly initialized `g_msvcp_locimp` (`vtable`, `_Refs=1`, 32-entry `_Facetvec`, `_Facetcount=32`), `g_msvcp_facet` (`vtable` with dtor/`_Incref`/`_Decref`), and 16-byte `g_msvcp_locale_obj[2]` for `_Ploc`/`_Plocale`.
+  - Exported `MSVCP140.dll!?_Getfacet@locale@std@@QEBAPEBVfacet@12@_K@Z` and `MSVCP140.dll!?get@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAHXZ`.
+- **XAudio2.9 Wwise Engine & Voice Processing-Pass Callbacks (`runtime/src/xaudio2.c`, Issue `#13`):**
+  - Implemented real `IXAudio2::RegisterForCallbacks` / `UnregisterForCallbacks` and invoked `OnProcessingPassStart`/`End` + `OnVoiceProcessingPassStart`/`End` on each audio quantum (outside the mixer mutex with live-callback guards) so Wwise on the 117 MB `re2.exe` receives processing-pass ticks instead of resetting `XAudio2Create` in a silent loop.
+- **Dedicated Right Analog Stick on Touch Pad (`PadView.java`, Issue `#10`):**
+  - Added a visible Right Analog Stick driving XInput `rx`/`ry` camera look cleanly between the D-Pad and face buttons (mirroring `LS`/`RS`), while keeping free touch-drag camera look and quick menu taps on empty screen space.
+- **Live First-Boot JIT Progress Overlay (`Re2Activity.java`, `android_main.c`, `hp_d3d11.cpp`, `strings.xml`, `values-de/strings.xml`, Issues `#12`, `#16`):**
+  - Added a non-blocking bilingual EN/DE boot indicator displaying live compiled/cached JIT function counts during cold first-boot compilation and auto-hiding immediately upon the first Vulkan `Present`, so users no longer mistake cold JIT compilation for an infinite black screen.
+- **CI Build Fixes (`tools/fetch_deps.sh`, `.github/workflows/build-lazy-apk.yml`, Issue `#13`):**
+  - Auto-fetch `third_party/stb/stb_vorbis.c` in `tools/fetch_deps.sh` and removed duplicate host-side `SHA256SUMS.txt` overwrite in GitHub Actions.
+
 ## 0.3.3 (Startup Crash Fix for Classic ~119 MB DX11 Non-RT `re2.exe` Builds · Wide-Char `MSVCP140.dll` iostreams)
 - **Complete Wide-Char (`wchar_t`) `MSVCP140.dll` iostream / streambuf / ios / ctype / codecvt Suite (`runtime/src/ue5_compat.c`):**
   - Fixed immediate startup `SIGSEGV (addr=0x4)` affecting ~119 MB `dx11_non-rt` `re2.exe` builds (`0x7777000` / `0x7731000`, GitHub Issues `#2`–`#7` across Adreno 6xx/7xx/8xx and Mali GPUs).

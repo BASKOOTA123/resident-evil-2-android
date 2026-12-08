@@ -41,7 +41,7 @@ public class PadView extends View {
     private float lookX, lookY;
     static final float LOOK_GAIN = 1.0f;
     private final SparseArray<Integer> owner = new SparseArray<>();
-    private float stickCx, stickCy, stickR, lx, ly, rx, ry, rsX0, rsY0;
+    private float stickCx, stickCy, stickR, rStickCx, rStickCy, rStickR, lx, ly, rx, ry, rsX0, rsY0;
     private long rsT0;
     private boolean rsMoved;
     private int held;
@@ -96,7 +96,11 @@ public class PadView extends View {
         btns[9].r.set(w / 2f + u * 0.35f, u * 0.4f, w / 2f + u * 2.5f, u * 1.2f);        // Start
         float sb = u * 0.52f;
         btns[10].r.set(stickCx + stickR * 1.25f - sb, stickCy + stickR * 0.85f - sb, stickCx + stickR * 1.25f + sb, stickCy + stickR * 0.85f + sb);
-        btns[11].r.set(cx - d * 2.25f - sb, cy + d - sb, cx - d * 2.25f + sb, cy + d + sb);
+        /* Dedicated Right Analog Stick (camera look) between D-Pad and face buttons */
+        rStickR = u * 1.35f;
+        rStickCx = w - u * 6.3f;
+        rStickCy = h - u * 2.5f;
+        btns[11].r.set(rStickCx - rStickR * 1.25f - sb, rStickCy + rStickR * 0.85f - sb, rStickCx - rStickR * 1.25f + sb, rStickCy + rStickR * 0.85f + sb);
         /* D-Pad (RE2 Quick Weapon Slots) positioned cleanly right of the left stick */
         float dcx = stickCx + u * 3.1f, dcy = h - u * 4.4f, db = u * 0.48f, dd = u * 1.06f;
         btns[12].r.set(dcx - db, dcy - dd - db, dcx + db, dcy - dd + db); // Up
@@ -118,6 +122,12 @@ public class PadView extends View {
         cv.drawCircle(stickCx, stickCy, stickR, stroke);
         fill.setColor(Color.argb(145, 255, 255, 255));
         cv.drawCircle(stickCx + lx * stickR, stickCy - ly * stickR, stickR * 0.4f, fill);
+        /* Right Analog Stick (Camera Look) */
+        fill.setColor(Color.argb(58, 255, 255, 255));
+        cv.drawCircle(rStickCx, rStickCy, rStickR, fill);
+        cv.drawCircle(rStickCx, rStickCy, rStickR, stroke);
+        fill.setColor(Color.argb(145, 255, 255, 255));
+        cv.drawCircle(rStickCx + rx * rStickR, rStickCy - ry * rStickR, rStickR * 0.4f, fill);
         for (Btn b : btns) {
             boolean down = (held & b.bits) != 0;
             fill.setColor(down ? Color.argb(175, 218, 56, 58) : Color.argb(75, 0, 0, 0));
@@ -132,6 +142,8 @@ public class PadView extends View {
         if (!shown) return -2;
         float dx = x - stickCx, dy = y - stickCy;
         if (dx * dx + dy * dy < stickR * stickR * 2.1f) return -1;
+        float rdx = x - rStickCx, rdy = y - rStickCy;
+        if (rdx * rdx + rdy * rdy < rStickR * rStickR * 1.9f) return -4;
         for (int i = 0; i < btns.length; i++) {
             RectF r = new RectF(btns[i].r);
             r.inset(-r.width() * 0.14f, -r.height() * 0.14f);
@@ -161,6 +173,7 @@ public class PadView extends View {
             if (a == MotionEvent.ACTION_CANCEL || a == MotionEvent.ACTION_UP) owner.clear();
             if (h != null) {
                 if (h == -1) { lx = 0; ly = 0; }
+                if (h == -4) { rx = 0; ry = 0; }
                 if (h == -2) {
                     if (!rsMoved && e.getEventTime() - rsT0 < 300)
                         Re2Activity.nativeTap(e.getX(idx) / getWidth(), e.getY(idx) / getHeight());
@@ -185,6 +198,10 @@ public class PadView extends View {
                 float dx = (x - stickCx) / stickR, dy = (y - stickCy) / stickR, m = (float) Math.hypot(dx, dy);
                 if (m > 1) { dx /= m; dy /= m; }
                 if (dx != lx || -dy != ly) { lx = dx; ly = -dy; padChanged = true; }
+            } else if (h == -4) {
+                float dx = (x - rStickCx) / rStickR, dy = (y - rStickCy) / rStickR, m = (float) Math.hypot(dx, dy);
+                if (m > 1) { dx /= m; dy /= m; }
+                if (dx != rx || -dy != ry) { rx = dx; ry = -dy; padChanged = true; }
             } else if (h == -2) {
                 if (Math.hypot(x - rsX0, y - rsY0) > Math.max(stickR * 0.15f, 12f)) rsMoved = true;
                 if (rsMoved) Re2Activity.nativeLook((x - lookX) * LOOK_GAIN / getWidth(), (y - lookY) * LOOK_GAIN / getHeight());
