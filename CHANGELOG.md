@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.3 (Startup Crash Fix for Classic ~119 MB DX11 Non-RT `re2.exe` Builds · Wide-Char `MSVCP140.dll` iostreams)
+- **Complete Wide-Char (`wchar_t`) `MSVCP140.dll` iostream / streambuf / ios / ctype / codecvt Suite (`runtime/src/ue5_compat.c`):**
+  - Fixed immediate startup `SIGSEGV (addr=0x4)` affecting ~119 MB `dx11_non-rt` `re2.exe` builds (`0x7777000` / `0x7731000`, GitHub Issues `#2`–`#7` across Adreno 6xx/7xx/8xx and Mali GPUs).
+  - Implemented ~95 compiler-verified MSVC x64 `wchar_t` (`_W`) exports (`basic_ios<wchar_t>`, `basic_streambuf<wchar_t>`, `basic_ostream<wchar_t>`, `basic_istream<wchar_t>`, `basic_iostream<wchar_t>`, `ctype<wchar_t>`, `codecvt<wchar_t, char, _Mbstatet>`) plus standard stream data imports (`wcout`/`wcerr`/`wclog`/`wcin`/`cout`/`clog`/`cin`, `ctype<wchar_t>::id`, vtables/vbtables).
+  - Added exact MSVC x64 `_MostDerived != 0` virtual-base `vbptr` + `basic_ios` vtable initialization in `basic_ostream`, `basic_istream`, and `basic_iostream` constructors (`{0, 8}` / `{0, 16}` / `{0, 24}`), preventing null-`vbptr` dereferences when constructing standalone stack streams.
+
 ## 0.3.2 (1080p Balanced @ 30 fps on Galaxy Tab S8 Ultra · DXVK TBDR & RP-Safe Flush · Zero-Syscall `_setjmp`/`_longjmp`)
 - **Zero-Syscall `_setjmp`/`_longjmp` & Waiter-Tracked `WakeByAddress` (`runtime/src/w64_jit.c`, `runtime/include/eh64.h`, `eh64.c`, `k32_sync.c`):** On Android Bionic, standard `setjmp()`/`longjmp()` follows BSD semantics (`sigsetjmp(buf, 1)`), executing a `SYS_rt_sigprocmask` kernel syscall on every C++ EH function entry and every RE Engine `longjmp` fiber switch. Switching all JIT/EH/thread paths to POSIX `_setjmp`/`_longjmp` and adding a 64-bucket waiter hash table to `WakeByAddressSingle`/`All` slashed kernel `sys` CPU by **`-79%`** (`224% → 145%`, `-42%` to `-73%` `stime` per worker thread) and tripled idle CPU headroom (`86% → 248%`), lifting sustained 1080p Balanced gameplay from `25.3–27.0 fps` to **`29.7–30.0 fps`**.
 - **DXVK TBDR Fullscreen `LOAD_OP_DONT_CARE`, Selective Deferred Clears & Render-Pass-Aware Implicit Flush (`gfx/dxvk/prepare.py`):**
