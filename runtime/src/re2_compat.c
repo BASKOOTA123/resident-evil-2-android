@@ -51,11 +51,10 @@ static void concrt_cq_ctor_(CPU *c)
     RET(self);
 }
 
-static void concrt_cq_finish_clear_(CPU *c)
+static void concrt_cq_clear_impl(CPU *c, uint64_t self)
 {
-    uint64_t self = A(0);
     cq_rep_t *rep = cq_get_rep(self);
-    if (!rep) RETV();
+    if (!rep) return;
     for (;;) {
         pthread_mutex_lock(&rep->mu);
         cq_node_t *n = rep->head;
@@ -71,6 +70,11 @@ static void concrt_cq_finish_clear_(CPU *c)
             w64_call(c, assign_destroy, 4, self, 0, (uint64_t)(uintptr_t)n->page, 0);
         free(n);
     }
+}
+
+static void concrt_cq_finish_clear_(CPU *c)
+{
+    concrt_cq_clear_impl(c, A(0));
     RETV();
 }
 
@@ -79,7 +83,7 @@ static void concrt_cq_dtor_(CPU *c)
     uint64_t self = A(0);
     cq_rep_t *rep = cq_get_rep(self);
     if (rep) {
-        concrt_cq_finish_clear_(c);
+        concrt_cq_clear_impl(c, self);
         pthread_mutex_destroy(&rep->mu);
         free(rep);
         wr64(self + 0x08, 0);
@@ -772,6 +776,11 @@ static const uint8_t kGuidDisplayArrival[16] = {
 };
 static uint64_t re2_vram_budget_bytes(void)
 {
+    const char *panvk = getenv("RE2_PANVK");
+    if (panvk && panvk[0] == '1') {
+        /* PanVK on Mali currently hits an mmap/VRAM ceiling near ~2.7 GiB; stay safely below it. */
+        return 1536ull << 20;
+    }
     long pages = sysconf(_SC_PHYS_PAGES), ps = sysconf(_SC_PAGESIZE);
     uint64_t ram = (pages > 0 && ps > 0) ? (uint64_t)pages * (uint64_t)ps : (8ull << 30);
     /* Keep 8 GB Android devices safely below LMK kill thresholds (3 GiB VRAM budget)

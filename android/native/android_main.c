@@ -187,19 +187,53 @@ void w64_audio_sink_write(const float *frames, int n) { if (g_astream) SDL_PutAu
 int w64_audio_sink_queued(void) { return g_astream ? SDL_GetAudioStreamQueued(g_astream) / (g_ach * (int)sizeof(float)) : 0; }
 int w64_audio_sink_dev_frames(void) { return g_dev_frames; }
 
-/* ---- gamepads -> XInput pad 0 (SDL hardware gamepad + on-screen PadView) ---- */
-static SDL_Gamepad *g_pad;
-static struct { uint16_t buttons; uint8_t lt, rt; int16_t lx, ly, rx, ry; } g_hw, g_vpad;
+/* ---- gamepads -> XInput pad 0 (up to 4 SDL hardware gamepads merged + on-screen PadView) ---- */
+#define MAX_HW_PADS 4
+typedef struct { uint16_t buttons; uint8_t lt, rt; int16_t lx, ly, rx, ry; } pad_state_t;
+static SDL_Gamepad *g_pads[MAX_HW_PADS];
+static pad_state_t  g_hw_pads[MAX_HW_PADS];
+static pad_state_t  g_vpad;
 static pthread_mutex_t g_pad_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_sw, g_sh;
+
+static int is_phantom_gamepad_name(const char *name)
+{
+    if (!name || !*name) return 0;
+    static const char *const kBad[] = {
+        "uinput-fpc", "fingerprint", "fpc", "goodix", "gpio-keys", "touchscreen",
+        "synaptics", "focaltech", "atmel", "elan", "sensor", "virtual", "qwerty"
+    };
+    for (size_t i = 0; i < sizeof kBad / sizeof kBad[0]; i++) {
+        if (strcasestr(name, kBad[i])) return 1;
+    }
+    return 0;
+}
+
+static int16_t pick_axis(int16_t a, int16_t b)
+{
+    int aa = a < 0 ? -(int)a : (int)a;
+    int bb = b < 0 ? -(int)b : (int)b;
+    return bb > aa ? b : a;
+}
 
 static void pad_publish(void)
 {
     pthread_mutex_lock(&g_pad_mu);
-    #define PICK(f) (g_vpad.f ? g_vpad.f : g_hw.f)
-    w64_xinput_set(0, 1, g_hw.buttons | g_vpad.buttons,
-                   g_hw.lt > g_vpad.lt ? g_hw.lt : g_vpad.lt,
-                   g_hw.rt > g_vpad.rt ? g_hw.rt : g_vpad.rt,
+    pad_state_t hw = { 0 };
+    for (int i = 0; i < MAX_HW_PADS; i++) {
+        if (!g_pads[i]) continue;
+        hw.buttons |= g_hw_pads[i].buttons;
+        if (g_hw_pads[i].lt > hw.lt) hw.lt = g_hw_pads[i].lt;
+        if (g_hw_pads[i].rt > hw.rt) hw.rt = g_hw_pads[i].rt;
+        hw.lx = pick_axis(hw.lx, g_hw_pads[i].lx);
+        hw.ly = pick_axis(hw.ly, g_hw_pads[i].ly);
+        hw.rx = pick_axis(hw.rx, g_hw_pads[i].rx);
+        hw.ry = pick_axis(hw.ry, g_hw_pads[i].ry);
+    }
+    #define PICK(f) (g_vpad.f ? g_vpad.f : hw.f)
+    w64_xinput_set(0, 1, hw.buttons | g_vpad.buttons,
+                   hw.lt > g_vpad.lt ? hw.lt : g_vpad.lt,
+                   hw.rt > g_vpad.rt ? hw.rt : g_vpad.rt,
                    PICK(lx), PICK(ly), PICK(rx), PICK(ry));
     #undef PICK
     pthread_mutex_unlock(&g_pad_mu);
@@ -221,30 +255,78 @@ static uint16_t xbutton(int b)
 
 static int16_t inv(int16_t v) { return v == -32768 ? 32767 : (int16_t)-v; }
 
+static int find_pad_slot(SDL_JoystickID id)
+{
+    for (int i = 0; i < MAX_HW_PADS; i++)
+        if (g_pads[i] && SDL_GetGamepadID(g_pads[i]) == id) return i;
+    return -1;
+}
+
 static void gamepad_event(const SDL_Event *e)
 {
     switch (e->type) {
-    case SDL_EVENT_GAMEPAD_ADDED:
-        if (!g_pad) { g_pad = SDL_OpenGamepad(e->gdevice.which); w64_log("[android] gamepad %s", g_pad ? SDL_GetGamepadName(g_pad) : "?"); }
+    case SDL_EVENT_GAMEPAD_ADDED: {
+        const char *gname = SDL_GetGamepadNameForID(e->gdevice.which);
+        if (is_phantom_gamepad_name(gname)) {
+            w64_log("[android] ignoring phantom OEM gamepad '%s'", gname ? gname : "?");
+            return;
+        }
+        if (find_pad_slot(e->gdevice.which) >= 0) return;
+        for (int i = 0; i < MAX_HW_PADS; i++) {
+            if (!g_pads[i]) {
+                SDL_Gamepad *p = SDL_OpenGamepad(e->gdevice.which);
+                if (p) {
+                    const char *nm = SDL_GetGamepadName(p);
+                    if (is_phantom_gamepad_name(nm)) {
+                        w64_log("[android] closing phantom OEM gamepad '%s'", nm ? nm : "?");
+                        SDL_CloseGamepad(p);
+                        return;
+                    }
+                    pthread_mutex_lock(&g_pad_mu);
+                    g_pads[i] = p;
+                    memset(&g_hw_pads[i], 0, sizeof g_hw_pads[i]);
+                    pthread_mutex_unlock(&g_pad_mu);
+                    w64_log("[android] gamepad[%d] '%s' opened (merged -> XInput 0)", i, nm ? nm : "?");
+                }
+                break;
+            }
+        }
         break;
-    case SDL_EVENT_GAMEPAD_REMOVED:
-        if (g_pad && SDL_GetGamepadID(g_pad) == e->gdevice.which) { SDL_CloseGamepad(g_pad); g_pad = NULL; memset(&g_hw, 0, sizeof g_hw); }
+    }
+    case SDL_EVENT_GAMEPAD_REMOVED: {
+        int s = find_pad_slot(e->gdevice.which);
+        if (s >= 0) {
+            pthread_mutex_lock(&g_pad_mu);
+            SDL_CloseGamepad(g_pads[s]);
+            g_pads[s] = NULL;
+            memset(&g_hw_pads[s], 0, sizeof g_hw_pads[s]);
+            pthread_mutex_unlock(&g_pad_mu);
+        }
         break;
+    }
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN: case SDL_EVENT_GAMEPAD_BUTTON_UP: {
+        int s = find_pad_slot(e->gbutton.which);
+        if (s < 0) return;
         uint16_t m = xbutton(e->gbutton.button);
-        if (e->gbutton.down) g_hw.buttons |= m; else g_hw.buttons &= (uint16_t)~m;
+        pthread_mutex_lock(&g_pad_mu);
+        if (e->gbutton.down) g_hw_pads[s].buttons |= m; else g_hw_pads[s].buttons &= (uint16_t)~m;
+        pthread_mutex_unlock(&g_pad_mu);
         break;
     }
     case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
+        int s = find_pad_slot(e->gaxis.which);
+        if (s < 0) return;
         int16_t v = e->gaxis.value;
+        pthread_mutex_lock(&g_pad_mu);
         switch (e->gaxis.axis) {
-        case SDL_GAMEPAD_AXIS_LEFTX: g_hw.lx = v; break;
-        case SDL_GAMEPAD_AXIS_LEFTY: g_hw.ly = inv(v); break;
-        case SDL_GAMEPAD_AXIS_RIGHTX: g_hw.rx = v; break;
-        case SDL_GAMEPAD_AXIS_RIGHTY: g_hw.ry = inv(v); break;
-        case SDL_GAMEPAD_AXIS_LEFT_TRIGGER: g_hw.lt = (uint8_t)(v > 0 ? v >> 7 : 0); break;
-        case SDL_GAMEPAD_AXIS_RIGHT_TRIGGER: g_hw.rt = (uint8_t)(v > 0 ? v >> 7 : 0); break;
+        case SDL_GAMEPAD_AXIS_LEFTX: g_hw_pads[s].lx = v; break;
+        case SDL_GAMEPAD_AXIS_LEFTY: g_hw_pads[s].ly = inv(v); break;
+        case SDL_GAMEPAD_AXIS_RIGHTX: g_hw_pads[s].rx = v; break;
+        case SDL_GAMEPAD_AXIS_RIGHTY: g_hw_pads[s].ry = inv(v); break;
+        case SDL_GAMEPAD_AXIS_LEFT_TRIGGER: g_hw_pads[s].lt = (uint8_t)(v > 0 ? v >> 7 : 0); break;
+        case SDL_GAMEPAD_AXIS_RIGHT_TRIGGER: g_hw_pads[s].rt = (uint8_t)(v > 0 ? v >> 7 : 0); break;
         }
+        pthread_mutex_unlock(&g_pad_mu);
         break;
     }
     default: return;
@@ -359,20 +441,22 @@ static void seed_re2_config(const char *userdir, int sw, int sh, int fps_cap, co
     snprintf(mp, sizeof mp, "%s/.cfg_re2_v7", userdir);
     long pages = sysconf(_SC_PHYS_PAGES), ps = sysconf(_SC_PAGESIZE);
     uint64_t ram = (pages > 0 && ps > 0) ? (uint64_t)pages * (uint64_t)ps : (8ull << 30);
-    int low_ram = (ram <= (9ull << 30));
+    const char *panvk_env = getenv("RE2_PANVK");
+    int is_panvk = (panvk_env && panvk_env[0] == '1');
+    int low_ram = (ram <= (9ull << 30)) || is_panvk;
     int is_low = (preset && strcmp(preset, "low") == 0);
     int is_high = (preset && strcmp(preset, "high") == 0);
     const char *il_env = getenv("HP_RE2_INTERLACED");
     /* Use RE Engine native temporal Interlaced rendering by default on Low, and on <=8 GB / 30 FPS
      * mobile thermal profiles at Balanced/900p+ (cuts G-buffer & deferred lighting ~42% while TAA
      * reconstructs a crisp frame; >=12 GB flagships like Odin 3 stay full Progressive). */
-    int auto_il = is_low || (low_ram && (fps_cap == 30 || sw >= 1600));
+    int auto_il = is_low || is_panvk || (low_ram && (fps_cap == 30 || sw >= 1600));
     int rmethod = (il_env && *il_env) ? (atoi(il_env) != 0 ? 1 : 0) : (auto_il ? 1 : 0);
     const char *fsr_env = getenv("HP_RE2_FSR");
     int fsr_ovr = (fsr_env && *fsr_env) ? atoi(fsr_env) : -1;
     char want_sig[128], have_sig[128] = "";
-    snprintf(want_sig, sizeof want_sig, "%s:%d:%dx%d:r%d:m%d:f%d\n",
-             preset ? preset : "balanced", fps_cap, sw, sh, low_ram, rmethod, fsr_ovr);
+    snprintf(want_sig, sizeof want_sig, "%s:%d:%dx%d:r%d:p%d:m%d:f%d\n",
+             preset ? preset : "balanced", fps_cap, sw, sh, low_ram, is_panvk, rmethod, fsr_ovr);
     FILE *mf = fopen(mp, "rb");
     if (mf) {
         size_t n = fread(have_sig, 1, sizeof have_sig - 1, mf);
@@ -411,6 +495,7 @@ static void seed_re2_config(const char *userdir, int sw, int sh, int fps_cap, co
         vol = 0; refl = 1; ssss = 1; dof = 1; lens = 0; cshd = 1; part = 1;
         fsr = (sw >= 1920) ? 3 : (sw >= 1500) ? 2 : 1;
     }
+    if (is_panvk && tex > 2) tex = 2; /* PanVK: cap texture pool at 0.5 GB to avoid ~2.7 GB VRAM OOM */
     if (fsr_ovr >= 0 && fsr_ovr <= 4) fsr = fsr_ovr;
     /* Always use PCFrame_Rate=2 (Variable) in RE2 so the precision monotonic pacer in
      * hp_native_present() is the single source of truth for 30/60 FPS pacing (avoids double-limiting
@@ -513,6 +598,24 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
         sigaction(SIGFPE, &sa, NULL);
         sigaction(SIGABRT, &sa, NULL);
     }
+    char logp[1200];
+    snprintf(logp, sizeof logp, "%s/runtime.log", w64_userdir);
+    unlink(logp);
+    setenv("W64_LOGFILE", logp, 0);
+    if (getenv("W64_TRACE")) w64_trace = atoi(getenv("W64_TRACE"));
+    { extern int g_eh_trace; if (getenv("W64_EH_TRACE")) g_eh_trace = 1; }
+    if (chdir(w64_gamedir)) {}
+
+    /* Load selected Vulkan driver (Auto Adreno-6xx Turnip / System / Custom user .zip/.so) BEFORE DXVK init. */
+    const char *vk_tmp = getenv("RE2_VK_TEMP_DIR");
+    re2LoadCustomVulkanDriver(vk_tmp ? vk_tmp : w64_userdir);
+    int is_panvk = (re2GetVulkanDriverSummary() && strcasestr(re2GetVulkanDriverSummary(), "panvk"))
+                || (re2GetDetectedGpu() && strcasestr(re2GetDetectedGpu(), "panvk"));
+    if (is_panvk) {
+        setenv("RE2_PANVK", "1", 1);
+        w64_log("[diag] PanVK detected: capping VRAM budget to 1536 MiB, low-RAM textures & 32 MiB DXVK chunks");
+    }
+
     if (!getenv("DXVK_CONFIG_FILE")) {
         const char *fe0 = getenv("W64_FPS_CAP");
         int fcap0 = (fe0 && atoi(fe0) == 30) ? 30 : 60;
@@ -526,23 +629,15 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 "d3d11.floatControls = False\n"
                 "dxvk.numCompilerThreads = %d\n"
                 "dxgi.maxFrameLatency = %d\n",
-                (fcap0 <= 30) ? 2 : 3,
-                (fcap0 <= 30) ? 2 : 3);
+                (is_panvk || fcap0 <= 30) ? 2 : 3,
+                (is_panvk || fcap0 <= 30) ? 2 : 3);
+            if (is_panvk) {
+                fprintf(cf, "dxvk.maxChunkSize = 32\n");
+            }
             fclose(cf);
             setenv("DXVK_CONFIG_FILE", confp, 0);
         }
     }
-    char logp[1200];
-    snprintf(logp, sizeof logp, "%s/runtime.log", w64_userdir);
-    unlink(logp);
-    setenv("W64_LOGFILE", logp, 0);
-    if (getenv("W64_TRACE")) w64_trace = atoi(getenv("W64_TRACE"));
-    { extern int g_eh_trace; if (getenv("W64_EH_TRACE")) g_eh_trace = 1; }
-    if (chdir(w64_gamedir)) {}
-
-    /* Load selected Vulkan driver (Auto Adreno-6xx Turnip / System / Custom user .zip/.so) BEFORE DXVK init. */
-    const char *vk_tmp = getenv("RE2_VK_TEMP_DIR");
-    re2LoadCustomVulkanDriver(vk_tmp ? vk_tmp : w64_userdir);
 
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD)) { w64_log("[android] SDL_Init: %s", SDL_GetError()); return 1; }

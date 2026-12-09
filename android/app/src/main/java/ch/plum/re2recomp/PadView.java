@@ -46,15 +46,29 @@ public class PadView extends View {
     private boolean rsMoved;
     private int held;
 
+    static boolean isRealGamepad(InputDevice d) {
+        if (d == null || d.isVirtual()) return false;
+        int src = d.getSources();
+        boolean hasPad = (src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+                || (src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
+        if (!hasPad) return false;
+        String name = d.getName();
+        if (name != null) {
+            String lo = name.toLowerCase(java.util.Locale.ROOT);
+            if (lo.contains("uinput-fpc") || lo.contains("fingerprint") || lo.contains("fpc")
+                    || lo.contains("goodix") || lo.contains("gpio-keys") || lo.contains("touchscreen")
+                    || lo.contains("synaptics") || lo.contains("focaltech") || lo.contains("atmel")
+                    || lo.contains("elan") || lo.contains("sensor") || lo.contains("virtual")
+                    || lo.contains("qwerty")) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static boolean hasHardwareGamepad() {
         for (int id : InputDevice.getDeviceIds()) {
-            InputDevice d = InputDevice.getDevice(id);
-            if (d == null) continue;
-            int src = d.getSources();
-            if ((src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
-                    || (src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK) {
-                return true;
-            }
+            if (isRealGamepad(InputDevice.getDevice(id))) return true;
         }
         return false;
     }

@@ -55,14 +55,37 @@ void w64_backtrace(CPU *c)
             (unsigned long long)c->rip, (unsigned long long)c->rsp, (unsigned long long)c->rax,
             (unsigned long long)c->rcx, (unsigned long long)c->rdx, (unsigned long long)c->r8,
             (unsigned long long)c->r9);
+    w64_log("  rbx %#llx rbp %#llx rsi %#llx rdi %#llx r10 %#llx r11 %#llx r12 %#llx r13 %#llx r14 %#llx r15 %#llx",
+            (unsigned long long)c->rbx, (unsigned long long)c->rbp, (unsigned long long)c->rsi,
+            (unsigned long long)c->rdi, (unsigned long long)c->r10, (unsigned long long)c->r11,
+            (unsigned long long)c->r12, (unsigned long long)c->r13, (unsigned long long)c->r14,
+            (unsigned long long)c->r15);
     uint64_t base = w64_teb ? rd64((uint64_t)(uintptr_t)w64_teb + TEB_STACK_BASE) : 0;
     int n = 0;
+    uint64_t first_caller = 0;
     for (uint64_t p = c->rsp; p + 8 <= base && n < 24 && p < c->rsp + 0x8000; p += 8) {
         uint64_t v = rd64(p);
         if (w64_module_by_va(v) && v > w64_module_by_va(v)->base + 0x1000) {
             w64_log("  [rsp+%#llx] %#llx", (unsigned long long)(p - c->rsp), (unsigned long long)v);
+            if (!first_caller) first_caller = v;
             n++;
         }
+    }
+    if (first_caller) {
+        w64_module_t *m = w64_module_by_va(first_caller);
+        if (m && first_caller >= m->base + 0x1020 && first_caller + 16 <= m->base + m->size) {
+            const uint8_t *b = (const uint8_t *)(uintptr_t)(first_caller - 32);
+            char hex[192];
+            int pos = 0;
+            for (int i = 0; i < 40 && pos + 4 < (int)sizeof hex; i++)
+                pos += snprintf(hex + pos, sizeof hex - (size_t)pos, "%02x ", b[i]);
+            w64_log("  code[%#llx-32..+8]: %s", (unsigned long long)first_caller, hex);
+        }
+    }
+    if (c->rsp && c->rsp + 32 <= base) {
+        w64_log("  stack[0..+0x18]: %#llx %#llx %#llx %#llx",
+                (unsigned long long)rd64(c->rsp), (unsigned long long)rd64(c->rsp + 8),
+                (unsigned long long)rd64(c->rsp + 16), (unsigned long long)rd64(c->rsp + 24));
     }
 }
 

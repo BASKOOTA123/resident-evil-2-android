@@ -242,9 +242,7 @@ public class Re2Activity extends SDLActivity {
         }
         if ("auto".equals(touchMode) && padView != null && event.getDeviceId() > 0
                 && kc != KeyEvent.KEYCODE_VOLUME_UP && kc != KeyEvent.KEYCODE_VOLUME_DOWN && kc != KeyEvent.KEYCODE_VOLUME_MUTE) {
-            InputDevice d = event.getDevice();
-            if (d != null && ((d.getSources() & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
-                    || (d.getSources() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK)) {
+            if (PadView.isRealGamepad(event.getDevice())) {
                 padView.hideForGamepad();
             }
         }
@@ -253,7 +251,8 @@ public class Re2Activity extends SDLActivity {
 
     @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
         if ("auto".equals(touchMode) && padView != null && event.getDeviceId() > 0
-                && (event.getSource() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK) {
+                && (event.getSource() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+                && PadView.isRealGamepad(event.getDevice())) {
             padView.hideForGamepad();
         }
         return super.dispatchGenericMotionEvent(event);

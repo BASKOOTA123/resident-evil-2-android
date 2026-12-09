@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.6 (CONCRT140 Destructor Stack Fix · Samsung Xclipse 940 DXVK Support · Multi-Gamepad & Xiaomi `uinput-fpc` Filter · PanVK VRAM Cap)
+- **Fixed `CONCRT140.dll` `_Concurrent_queue_base_v4` Destructor Double-`RETV()` Stack Corruption (`runtime/src/re2_compat.c`):**
+  - `concrt_cq_dtor_()` previously called `concrt_cq_finish_clear_(c)` (which already executes `RETV()`, popping `c->rsp += 8`) and then called `RETV()` a second time, shifting the guest stack pointer by `+8` bytes whenever a `concurrency::concurrent_queue` was torn down (e.g., on scene/cutscene transitions). Extracted a clean `concrt_cq_clear_impl()` helper so `c->rsp` stays exact.
+- **Enhanced Fatal Guest-Dispatch Diagnostics (`runtime/src/core.c`, Issues `#8`, `#13`, `#21`, `#23`):**
+  - Extended `w64_backtrace()` to log full GPR state (`rbx`–`r15`), the top 4 stack qwords, and the raw x86-64 bytes around the first PE caller on stack (`[caller-32..+8]`), making any remaining non-RT build crash immediately diagnosable directly from exported user logs.
+- **Samsung Xclipse 940 / Exynos 2400 Vulkan Feature-Level Support (`gfx/dxvk/prepare.py`, Issue `#22`):**
+  - Relaxed remaining desktop-only `VK_TRUE` Vulkan feature requirements in DXVK `D3D11Device::GetDeviceFeatures()` (`geometryShader`, `robustBufferAccess`, `shaderStorageImageWriteWithoutFormat`, `shaderDrawParameters`, `depthClamp`, `depthBiasClamp`, `fillModeNonSolid`, `sampleRateShading`, `shaderClipDistance`, `shaderCullDistance`, `occlusionQueryPrecise`, `fullDrawIndexUint32`, `logicOp`, `variableMultisampleRate`, `vertexPipelineStoresAndAtomics`) to `supported.*` so `D3D11CreateDevice` no longer fails with `HRESULT 0x80070057` on Samsung Xclipse 940 (Vulkan 1.3), and added explicit missing-feature logging if `CheckFeatureLevelSupport` ever rejects an adapter.
+- **Xiaomi `uinput-fpc` Phantom-Gamepad Filter & Multi-Gamepad Merge (`android_main.c`, `PadView.java`, `Re2Activity.java`, Issue `#15`):**
+  - Filtered phantom OEM input devices (`uinput-fpc`, `fingerprint`, `fpc`, `goodix`, `gpio-keys`, `touchscreen`, `synaptics`, `focaltech`, `atmel`, `elan`, `sensor`, `virtual`, `qwerty`) so they never hijack the sole gamepad slot or falsely hide touch controls.
+  - Replaced single-gamepad `g_pad` with a 4-slot merged pool feeding XInput Pad 0 so Bluetooth/USB controllers (e.g., Cyclone 2 in DS4 mode on Xiaomi Pad 6S Pro) always work even when auxiliary HID devices are present.
+- **PanVK ~2.7 GB VRAM Ceiling Protection (`android_main.c`, `re2_compat.c`, Issue `#19`):**
+  - Automatically detects `"panvk"` in the active Vulkan driver / GPU summary, caps reported D3DKMT VRAM budget to **`1536 MiB`**, forces the low-RAM `0.5 GB` texture streaming pool + Interlaced rendering, and sets `dxvk.maxChunkSize = 32` + `dxvk.numCompilerThreads = 2`.
+
 ## 0.3.5 (Thermal & Power Efficiency Update · 4-Core 30 FPS Cap · Adaptive Yield Backoff · Zero-Spin 30 FPS Pacer)
 - **Mobile Thermal CPU Cap for All-Big Oryon & Flagship SoCs (`runtime/src/k32_misc.c`):**
   - On all-big 8-core SoCs where every core exceeds 50% capacity (e.g. **Snapdragon 8 Elite / 8 Elite Gen 5** Oryon) and on big.LITTLE SoCs with `> 4` perf cores (SD 8 Gen 2/3), `w64_reported_cpus()` now caps reported CPUs to **`4` at 30 FPS** (and **`6` at 60 FPS**), preventing RE Engine from spawning 8 full-clock job workers and driving sustained all-core thermal boost. (`W64_MAX_CPUS` still overrides manually.)

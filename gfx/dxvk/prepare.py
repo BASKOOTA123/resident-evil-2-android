@@ -139,21 +139,43 @@ f.write_text(f.read_text() + '\n// tm: called by the bridge (gfx/d3d11_bridge.cp
 D = "src/d3d11/d3d11_device.cpp"
 import re
 for feat in ("independentBlend", "multiViewport", "shaderImageGatherExtended", "dualSrcBlend", "imageCubeArray",
-             "drawIndirectFirstInstance", "fragmentStoresAndAtomics", "multiDrawIndirect", "tessellationShader"):
+             "drawIndirectFirstInstance", "fragmentStoresAndAtomics", "multiDrawIndirect", "tessellationShader",
+             "geometryShader", "shaderStorageImageWriteWithoutFormat",
+             "depthClamp", "depthBiasClamp", "fillModeNonSolid", "sampleRateShading",
+             "shaderClipDistance", "shaderCullDistance", "occlusionQueryPrecise", "fullDrawIndexUint32",
+             "logicOp", "variableMultisampleRate", "vertexPipelineStoresAndAtomics"):
     m = re.search(r"\n( +enabled\.core\.features\.%s +)= VK_TRUE;" % feat, (args.output / D).read_text())
     if not m:
         raise SystemExit("Patch mismatch: %s: %s" % (D, feat))
     replace(D, m.group(1) + "= VK_TRUE;", m.group(1) + "= supported.core.features.%s;" % feat)
+replace(D, "    enabled.shaderDrawParameters.shaderDrawParameters             = VK_TRUE;",
+        "    enabled.shaderDrawParameters.shaderDrawParameters             = supported.shaderDrawParameters.shaderDrawParameters;")
 replace(D, "      enabled.extTransformFeedback.transformFeedback              = VK_TRUE;\n      enabled.extTransformFeedback.geometryStreams                = VK_TRUE;",
         "      enabled.extTransformFeedback.transformFeedback              = supported.extTransformFeedback.transformFeedback;\n"
         "      enabled.extTransformFeedback.geometryStreams                = supported.extTransformFeedback.geometryStreams;")
-replace(D, "      enabled.core.features.vertexPipelineStoresAndAtomics        = VK_TRUE;\n    }\n    \n    return enabled;",
-        "      enabled.core.features.vertexPipelineStoresAndAtomics        = VK_TRUE;\n    }\n    \n"
+replace(D, "    if (!adapter->checkFeatureSupport(features))\n      return false;",
+        "    if (!adapter->checkFeatureSupport(features)) {\n"
+        "      const auto& sf = adapter->features().core.features;\n"
+        "      Logger::err(str::format(\"D3D11Device::CheckFeatureLevelSupport failed (fl=\", std::hex, featureLevel,\n"
+        "        \" BC=\", sf.textureCompressionBC, \" GS=\", sf.geometryShader, \" clip=\", sf.shaderClipDistance,\n"
+        "        \" cull=\", sf.shaderCullDistance, \" clamp=\", sf.depthClamp, \" nonSolid=\", sf.fillModeNonSolid,\n"
+        "        \" sampleRate=\", sf.sampleRateShading, \" drawParam=\", adapter->features().shaderDrawParameters.shaderDrawParameters, \")\"));\n"
+        "      return false;\n"
+        "    }")
+replace(D, "      enabled.core.features.vertexPipelineStoresAndAtomics        = supported.core.features.vertexPipelineStoresAndAtomics;\n    }\n    \n    return enabled;",
+        "      enabled.core.features.vertexPipelineStoresAndAtomics        = supported.core.features.vertexPipelineStoresAndAtomics;\n    }\n    \n"
         "    static bool tmLogged = false;\n"
         "    if (!tmLogged && featureLevel >= D3D_FEATURE_LEVEL_11_0) {\n"
         "      tmLogged = true;\n"
         "      std::string m;\n"
         "      const auto& f = supported.core.features;\n"
+        "      if (!f.geometryShader) m += \" geometryShader\";\n"
+        "      if (!f.depthClamp) m += \" depthClamp\";\n"
+        "      if (!f.fillModeNonSolid) m += \" fillModeNonSolid\";\n"
+        "      if (!f.sampleRateShading) m += \" sampleRateShading\";\n"
+        "      if (!f.shaderClipDistance) m += \" shaderClipDistance\";\n"
+        "      if (!f.shaderCullDistance) m += \" shaderCullDistance\";\n"
+        "      if (!f.occlusionQueryPrecise) m += \" occlusionQueryPrecise\";\n"
         "      if (!f.independentBlend) m += \" independentBlend\";\n"
         "      if (!f.multiViewport) m += \" multiViewport\";\n"
         "      if (!f.shaderImageGatherExtended) m += \" shaderImageGatherExtended\";\n"
@@ -161,8 +183,10 @@ replace(D, "      enabled.core.features.vertexPipelineStoresAndAtomics        = 
         "      if (!f.imageCubeArray) m += \" imageCubeArray\";\n"
         "      if (!f.drawIndirectFirstInstance) m += \" drawIndirectFirstInstance\";\n"
         "      if (!f.fragmentStoresAndAtomics) m += \" fragmentStoresAndAtomics\";\n"
+        "      if (!f.vertexPipelineStoresAndAtomics) m += \" vertexPipelineStoresAndAtomics\";\n"
         "      if (!f.multiDrawIndirect) m += \" multiDrawIndirect\";\n"
         "      if (!f.tessellationShader) m += \" tessellationShader\";\n"
+        "      if (!supported.shaderDrawParameters.shaderDrawParameters) m += \" shaderDrawParameters\";\n"
         "      if (!supported.extTransformFeedback.transformFeedback) m += \" transformFeedback\";\n"
         "      if (!m.empty()) Logger::warn(str::format(\"tm: GPU lacks optional features:\", m));\n"
         "    }\n"
@@ -1032,7 +1056,7 @@ replace("src/d3d11/d3d11_device.cpp",
         "#else\n"
         "    const bool hpNoRobust = !hpNoRobEnv.empty() && hpNoRobEnv != \"0\";\n"
         "#endif\n"
-        "    enabled.core.features.robustBufferAccess                      = hpNoRobust ? VK_FALSE : VK_TRUE;\n")
+        "    enabled.core.features.robustBufferAccess                      = hpNoRobust ? VK_FALSE : supported.core.features.robustBufferAccess;\n")
 replace("src/d3d11/d3d11_device.cpp",
         "    enabled.extRobustness2.robustBufferAccess2                    = supported.extRobustness2.robustBufferAccess2;\n"
         "    enabled.extRobustness2.robustImageAccess2                     = supported.extRobustness2.robustImageAccess2;\n",
