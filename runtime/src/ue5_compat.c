@@ -1389,7 +1389,7 @@ static void u_aligned_realloc_(CPU *c)
     void *oldp = AP(0);
     size_t sz = (size_t)A(1), align = (size_t)A(2);
     if (!oldp) { c->rcx = sz; c->rdx = align; u_aligned_malloc_(c); return; }
-    if (!sz) { u_aligned_free_(c); RET(0); }
+    if (!sz) { free(((void **)oldp)[-1]); RET(0); }
     size_t oldsz = ((size_t *)oldp)[-2];
     CPU tmp = *c; tmp.rcx = sz; tmp.rdx = align;
     u_aligned_malloc_(&tmp);

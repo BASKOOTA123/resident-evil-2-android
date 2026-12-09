@@ -232,6 +232,13 @@ static void crt_towupper_(CPU *c)
     RET((uint16_t)towupper(ch));
 }
 
+static void crt_towlower_(CPU *c)
+{
+    uint16_t ch = (uint16_t)A(0);
+    if (ch >= 'A' && ch <= 'Z') RET(ch + 32);
+    RET((uint16_t)towlower(ch));
+}
+
 static void crt_wcslwr_(CPU *c)
 {
     uint16_t *s = (uint16_t *)AP(0);
@@ -414,7 +421,18 @@ static void hid_GetHidGuid_(CPU *c)
 }
 
 /* ---- amd_ags_x64.dll (report no AMD driver so RE Engine uses standard D3D11) ---- */
-static void ags_Initialize_(CPU *c) { RET(4); /* AGS_NO_AMD_DRIVER_INSTALLED */ }
+static void ags_Init5_(CPU *c)
+{
+    /* AGS 5.x: agsInit(AGSContext **context, const AGSConfiguration *config, AGSGPUInfo *gpuInfo) */
+    if (A(0)) wr64(A(0), 0);
+    RET(4); /* AGS_NO_AMD_DRIVER_INSTALLED */
+}
+static void ags_Initialize_(CPU *c)
+{
+    /* AGS 6.x: agsInitialize(int agsVersion, const AGSConfiguration *config, AGSContext **context, AGSGPUInfo *gpuInfo) */
+    if (A(2)) wr64(A(2), 0);
+    RET(4); /* AGS_NO_AMD_DRIVER_INSTALLED */
+}
 static void ags_DeInitialize_(CPU *c) { RET(0); }
 static void ags_Fail_(CPU *c) { RET(1); }
 
@@ -464,8 +482,13 @@ typedef struct {
 typedef struct {
     uint64_t vtbl;
     int32_t refs;
-    int kind; /* 0=attr/mediatype, 1=bytestream, 2=sourcereader, 3=dxgimgr */
+    int kind; /* 0=attr/mediatype, 1=bytestream, 2=sourcereader, 3=dxgimgr, 4=sample, 5=buffer */
     int nkv;
+    uint32_t read_seq;
+    uint64_t sample_ts;
+    int is_audio;
+    uint8_t *buf_data;
+    uint32_t buf_len;
     mf_attr_kv_t kv[32];
     uint8_t wfx[24]; /* WAVEFORMATEX for IMFAudioMediaType::GetAudioFormat */
 } mf_obj_t;
@@ -474,7 +497,12 @@ static uint64_t g_mf_vt_attr[40];
 static uint64_t g_mf_vt_bs[20];
 static uint64_t g_mf_vt_sr[16];
 static uint64_t g_mf_vt_dxgi[12];
+static uint64_t g_mf_vt_sample[46];
+static uint64_t g_mf_vt_buf[10];
 static pthread_once_t g_mf_once = PTHREAD_ONCE_INIT;
+static uint8_t g_mf_black_nv12[640 * 360 * 3 / 2];
+static uint8_t g_mf_silent_pcm[6400]; /* ~33.3 ms @ 48 kHz 16-bit stereo */
+static int g_mf_bufs_ready;
 
 static mf_attr_kv_t *mf_find_kv(mf_obj_t *o, const mf_guid_t *k, int create)
 {
@@ -561,6 +589,7 @@ static void mf_Release_(CPU *c)
     mf_obj_t *o = (mf_obj_t *)AP(0);
     if (!o) RET(0);
     int32_t r = __atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+    if (o->kind == 2 && r <= 0) w64_log("[mf] SourceReader::Release (reads=%u)", o->read_seq);
     if (r <= 0) { free(o); RET(0); }
     RET((uint32_t)r);
 }
@@ -653,17 +682,130 @@ static void mf_sr_GetCurrentMediaType_(CPU *c)
     wr64(A(2), (uint64_t)(uintptr_t)mf_new_video_type());
     RET(0);
 }
-static void mf_sr_ReadSample_(CPU *c)
+static void mf_buf_QI_(CPU *c)
 {
-    /* ReadSample(this, dwStreamIndex, dwControlFlags, pdwActualStreamIndex, pdwStreamFlags, pllTimestamp, ppSample) */
-    uint32_t stream = AU(1);
-    uint64_t pActual = A(3), pFlags = A(4), pTs = A(5), pSample = A(6);
-    if (pActual) wr32(pActual, (stream == 1 || stream == 0xFFFFFFFDu) ? 1u : 0u);
-    if (pFlags) wr32(pFlags, 0x00000002u); /* MF_SOURCE_READERF_ENDOFSTREAM */
-    if (pTs) wr64(pTs, 0);
-    if (pSample) wr64(pSample, 0);
+    /* Return E_NOINTERFACE for IMF2DBuffer / IMF2DBuffer2 so RE Engine uses linear IMFMediaBuffer::Lock(). */
+    if (A(2)) wr64(A(2), 0);
+    RET(0x80004002u); /* E_NOINTERFACE */
+}
+static void mf_buf_Lock_(CPU *c)
+{
+    mf_obj_t *o = (mf_obj_t *)AP(0);
+    if (!o || !A(1)) RET(0x80004003u);
+    wr64(A(1), (uint64_t)(uintptr_t)o->buf_data);
+    if (A(2)) wr32(A(2), o->buf_len);
+    if (A(3)) wr32(A(3), o->buf_len);
     RET(0);
 }
+static void mf_buf_GetLen_(CPU *c)
+{
+    mf_obj_t *o = (mf_obj_t *)AP(0);
+    if (A(1)) wr32(A(1), o ? o->buf_len : 0u);
+    RET(0);
+}
+#define MF_SHIM_FRAMES   16u
+#define MF_FRAME_HNS     333333ull /* 33.33 ms @ 30 fps (100-ns units) */
+#define MF_TOTAL_DUR_HNS ((uint64_t)MF_SHIM_FRAMES * MF_FRAME_HNS)
+
+static mf_obj_t *mf_new_sample(int is_audio, uint64_t ts)
+{
+    if (!g_mf_bufs_ready) {
+        memset(g_mf_black_nv12, 16, 640 * 360);                   /* black Y plane */
+        memset(g_mf_black_nv12 + 640 * 360, 128, 640 * 180);      /* neutral UV plane */
+        memset(g_mf_silent_pcm, 0, sizeof g_mf_silent_pcm);
+        g_mf_bufs_ready = 1;
+    }
+    mf_obj_t *s = mf_new_obj(4, g_mf_vt_sample);
+    s->is_audio = is_audio;
+    s->sample_ts = ts;
+    return s;
+}
+static void mf_sample_GetTime_(CPU *c)
+{
+    mf_obj_t *s = (mf_obj_t *)AP(0);
+    if (A(1)) wr64(A(1), s ? s->sample_ts : 0ull);
+    RET(0);
+}
+static void mf_sample_GetDur_(CPU *c) { if (A(1)) wr64(A(1), MF_FRAME_HNS); RET(0); }
+static void mf_sample_GetBufCount_(CPU *c) { if (A(1)) wr32(A(1), 1u); RET(0); }
+static void mf_sample_GetBufByIdx_(CPU *c)
+{
+    mf_obj_t *s = (mf_obj_t *)AP(0);
+    if (!s || !A(2)) RET(0x80004003u);
+    mf_obj_t *b = mf_new_obj(5, g_mf_vt_buf);
+    b->is_audio = s->is_audio;
+    b->buf_data = s->is_audio ? g_mf_silent_pcm : g_mf_black_nv12;
+    b->buf_len  = s->is_audio ? (uint32_t)sizeof(g_mf_silent_pcm) : (uint32_t)sizeof(g_mf_black_nv12);
+    wr64(A(2), (uint64_t)(uintptr_t)b);
+    RET(0);
+}
+static void mf_sample_ConvertToContiguous_(CPU *c)
+{
+    mf_obj_t *s = (mf_obj_t *)AP(0);
+    if (!s || !A(1)) RET(0x80004003u);
+    mf_obj_t *b = mf_new_obj(5, g_mf_vt_buf);
+    b->is_audio = s->is_audio;
+    b->buf_data = s->is_audio ? g_mf_silent_pcm : g_mf_black_nv12;
+    b->buf_len  = s->is_audio ? (uint32_t)sizeof(g_mf_silent_pcm) : (uint32_t)sizeof(g_mf_black_nv12);
+    wr64(A(1), (uint64_t)(uintptr_t)b);
+    RET(0);
+}
+
+static void mf_sr_ReadSample_(CPU *c)
+{
+    /* ReadSample(this, dwStreamIndex, dwControlFlags, pdwActualStreamIndex, pdwStreamFlags, pllTimestamp, ppSample)
+     * RE Engine's movie state machine prebuffers 4 frames (normal playback) or 16 frames
+     * (ring size 0x10 in modes 0/3) in state 4 before transitioning to state 5 (Ready) ->
+     * state 7 (Playing) -> state 10/12 (Finished). Returning ENDOFSTREAM before [rbx+0x70]
+     * reaches the prebuffer threshold stalls the movie thread in state 4 forever (the
+     * Gas Station -> RPD & Bonus Modes infinite loading hang).
+     * Deliver MF_SHIM_FRAMES (16) black NV12 + silent PCM frames (~0.53 s), then audio EOS
+     * followed by video EOS so UpdateMovie drains cleanly and exits the transition movie. */
+    mf_obj_t *o = (mf_obj_t *)AP(0);
+    uint32_t stream = AU(1);
+    uint64_t pActual = A(3), pFlags = A(4), pTs = A(5), pSample = A(6);
+    uint32_t seq = o ? o->read_seq++ : (MF_SHIM_FRAMES * 2u);
+    uint32_t actual = 0u;
+    uint32_t flags = 0x00000002u; /* MF_SOURCE_READERF_ENDOFSTREAM */
+    uint64_t ts = MF_TOTAL_DUR_HNS;
+    mf_obj_t *smp = NULL;
+
+    if (stream == 0xFFFFFFFEu) {
+        if (seq < MF_SHIM_FRAMES * 2u) {
+            uint32_t frame = seq >> 1;
+            actual = seq & 1u;
+            flags = 0u;
+            ts = (uint64_t)frame * MF_FRAME_HNS;
+            smp = mf_new_sample((int)actual, ts);
+        } else if (seq == MF_SHIM_FRAMES * 2u) {
+            actual = 1u; /* audio EOS first, before video EOS triggers Flush+SetCurrentPosition */
+        } else {
+            actual = (seq & 1u) ? 0u : 1u;
+        }
+    } else if (stream == 1u || stream == 0xFFFFFFFDu) {
+        actual = 1u;
+        if (seq < MF_SHIM_FRAMES) {
+            flags = 0u;
+            ts = (uint64_t)seq * MF_FRAME_HNS;
+            smp = mf_new_sample(1, ts);
+        }
+    } else {
+        actual = 0u;
+        if (seq < MF_SHIM_FRAMES) {
+            flags = 0u;
+            ts = (uint64_t)seq * MF_FRAME_HNS;
+            smp = mf_new_sample(0, ts);
+        }
+    }
+
+    if (pActual) wr32(pActual, actual);
+    if (pFlags) wr32(pFlags, flags);
+    if (pTs) wr64(pTs, ts);
+    if (pSample) wr64(pSample, (uint64_t)(uintptr_t)smp);
+    RET(0);
+}
+static void mf_sr_SetCurrentPos_(CPU *c) { RET(0); }
+static void mf_sr_Flush_(CPU *c) { RET(0); }
 static void mf_sr_GetPresAttr_(CPU *c)
 {
     /* GetPresentationAttribute(this, dwStreamIndex, guidAttribute, pvarAttribute) */
@@ -671,7 +813,7 @@ static void mf_sr_GetPresAttr_(CPU *c)
     if (pv) {
         memset(AP(3), 0, 24);
         wr16(pv, 21 /* VT_UI8 */);
-        wr64(pv + 8, 1000000ull); /* 0.1 s duration */
+        wr64(pv + 8, MF_TOTAL_DUR_HNS);
     }
     RET(0);
 }
@@ -708,9 +850,9 @@ static void mf_init_vtables(void)
     g_mf_vt_sr[5] = w64_hostfn("IMFSourceReader::GetNativeMediaType", mf_sr_GetNativeMediaType_);
     g_mf_vt_sr[6] = w64_hostfn("IMFSourceReader::GetCurrentMediaType", mf_sr_GetCurrentMediaType_);
     g_mf_vt_sr[7] = w64_hostfn("IMFSourceReader::SetCurrentMediaType", mf_ok_);
-    g_mf_vt_sr[8] = w64_hostfn("IMFSourceReader::SetCurrentPosition", mf_ok_);
+    g_mf_vt_sr[8] = w64_hostfn("IMFSourceReader::SetCurrentPosition", mf_sr_SetCurrentPos_);
     g_mf_vt_sr[9] = w64_hostfn("IMFSourceReader::ReadSample", mf_sr_ReadSample_);
-    g_mf_vt_sr[10] = w64_hostfn("IMFSourceReader::Flush", mf_ok_);
+    g_mf_vt_sr[10] = w64_hostfn("IMFSourceReader::Flush", mf_sr_Flush_);
     g_mf_vt_sr[11] = w64_hostfn("IMFSourceReader::GetServiceForStream", ret_enotimpl_);
     g_mf_vt_sr[12] = w64_hostfn("IMFSourceReader::GetPresentationAttribute", mf_sr_GetPresAttr_);
 
@@ -720,6 +862,25 @@ static void mf_init_vtables(void)
     g_mf_vt_dxgi[2] = w64_hostfn("IMFDXGIDeviceManager::Release", mf_Release_);
     g_mf_vt_dxgi[5] = w64_hostfn("IMFDXGIDeviceManager::LockDevice", ret_enotimpl_);
     g_mf_vt_dxgi[6] = w64_hostfn("IMFDXGIDeviceManager::OpenDeviceHandle", mf_dxgi_OpenHandle_);
+
+    for (int i = 0; i < 33; i++) g_mf_vt_sample[i] = g_mf_vt_attr[i];
+    for (int i = 33; i < 46; i++) g_mf_vt_sample[i] = w64_hostfn("IMFSample::stub", mf_ok_);
+    g_mf_vt_sample[35] = w64_hostfn("IMFSample::GetSampleTime", mf_sample_GetTime_);
+    g_mf_vt_sample[37] = w64_hostfn("IMFSample::GetSampleDuration", mf_sample_GetDur_);
+    g_mf_vt_sample[39] = w64_hostfn("IMFSample::GetBufferCount", mf_sample_GetBufCount_);
+    g_mf_vt_sample[40] = w64_hostfn("IMFSample::GetBufferByIndex", mf_sample_GetBufByIdx_);
+    g_mf_vt_sample[41] = w64_hostfn("IMFSample::ConvertToContiguousBuffer", mf_sample_ConvertToContiguous_);
+    g_mf_vt_sample[42] = w64_hostfn("IMFSample::AddBuffer", mf_ok_);
+
+    for (int i = 0; i < 10; i++) g_mf_vt_buf[i] = w64_hostfn("IMFMediaBuffer::stub", mf_ok_);
+    g_mf_vt_buf[0] = w64_hostfn("IMFMediaBuffer::QueryInterface", mf_buf_QI_);
+    g_mf_vt_buf[1] = w64_hostfn("IMFMediaBuffer::AddRef", mf_AddRef_);
+    g_mf_vt_buf[2] = w64_hostfn("IMFMediaBuffer::Release", mf_Release_);
+    g_mf_vt_buf[3] = w64_hostfn("IMFMediaBuffer::Lock", mf_buf_Lock_);
+    g_mf_vt_buf[4] = w64_hostfn("IMFMediaBuffer::Unlock", mf_ok_);
+    g_mf_vt_buf[5] = w64_hostfn("IMFMediaBuffer::GetCurrentLength", mf_buf_GetLen_);
+    g_mf_vt_buf[6] = w64_hostfn("IMFMediaBuffer::SetCurrentLength", mf_ok_);
+    g_mf_vt_buf[7] = w64_hostfn("IMFMediaBuffer::GetMaxLength", mf_buf_GetLen_);
 }
 
 static void mf_Startup_(CPU *c) { pthread_once(&g_mf_once, mf_init_vtables); RET(0); /* S_OK */ }
@@ -750,7 +911,7 @@ static void mf_CreateSourceReader_(CPU *c)
     pthread_once(&g_mf_once, mf_init_vtables);
     if (!A(2)) RET(0x80004003u);
     wr64(A(2), (uint64_t)(uintptr_t)mf_new_obj(2, g_mf_vt_sr));
-    w64_log("[mf] MFCreateSourceReaderFromByteStream -> shim reader (EOS)");
+    w64_log("[mf] MFCreateSourceReaderFromByteStream -> shim reader (%u frames)", MF_SHIM_FRAMES);
     RET(0);
 }
 static void mf_CreateDXGIDeviceManager_(CPU *c)
@@ -888,6 +1049,7 @@ static const w64_export_t re2_compat_exports[] = {
     R("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vsscanf", crt_vsscanf_),
     R("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vswscanf", crt_vswscanf_),
     R("api-ms-win-crt-string-l1-1-0.dll", "towupper", crt_towupper_),
+    R("api-ms-win-crt-string-l1-1-0.dll", "towlower", crt_towlower_),
     R("api-ms-win-crt-string-l1-1-0.dll", "_wcslwr", crt_wcslwr_),
     R("api-ms-win-crt-string-l1-1-0.dll", "_wcsupr", crt_wcsupr_),
     R("api-ms-win-crt-string-l1-1-0.dll", "wcsncat_s", crt_wcsncat_s_),
@@ -913,6 +1075,7 @@ static const w64_export_t re2_compat_exports[] = {
     R("ucrtbase.dll", "__stdio_common_vsscanf", crt_vsscanf_),
     R("ucrtbase.dll", "__stdio_common_vswscanf", crt_vswscanf_),
     R("ucrtbase.dll", "towupper", crt_towupper_),
+    R("ucrtbase.dll", "towlower", crt_towlower_),
     R("ucrtbase.dll", "_wcslwr", crt_wcslwr_),
     R("ucrtbase.dll", "_wcsupr", crt_wcsupr_),
     R("ucrtbase.dll", "wcsncat_s", crt_wcsncat_s_),
@@ -956,9 +1119,15 @@ static const w64_export_t re2_compat_exports[] = {
     R("GDI32.dll", "D3DKMTCloseAdapter", ret_zero_),
     R("GDI32.dll", "D3DKMTQueryStatistics", d3dkmt_QueryStatistics_),
 
-    /* amd_ags_x64.dll */
+    /* amd_ags_x64.dll (AGS 5.x + 6.x) */
+    R("amd_ags_x64.dll", "agsInit", ags_Init5_),
+    R("amd_ags_x64.dll", "agsDeInit", ags_DeInitialize_),
     R("amd_ags_x64.dll", "agsInitialize", ags_Initialize_),
     R("amd_ags_x64.dll", "agsDeInitialize", ags_DeInitialize_),
+    R("amd_ags_x64.dll", "agsGetCrossfireGPUCount", ags_Fail_),
+    R("amd_ags_x64.dll", "agsGetVersionNumber", ags_Fail_),
+    R("amd_ags_x64.dll", "agsCheckDriverVersion", ags_Fail_),
+    R("amd_ags_x64.dll", "agsDriverExtensionsDX11_SetDiskShaderCacheEnabled", ags_Fail_),
     R("amd_ags_x64.dll", "agsSetDisplayMode", ags_Fail_),
     R("amd_ags_x64.dll", "agsDriverExtensionsDX11_CreateDevice", ags_Fail_),
     R("amd_ags_x64.dll", "agsDriverExtensionsDX11_DestroyDevice", ags_Fail_),
