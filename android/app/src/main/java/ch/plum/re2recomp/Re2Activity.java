@@ -122,6 +122,56 @@ public class Re2Activity extends SDLActivity {
     static native void nativeKey(int vk, boolean down);
     static native long[] nativeBootStats();
 
+    /* FPS, battery and SoC temperature, refreshed once a second. */
+    private void addStatsOverlay() {
+        final android.widget.TextView tv = new android.widget.TextView(this);
+        tv.setTextColor(0xFF00FF66);
+        tv.setBackgroundColor(0x99000000);
+        tv.setTextSize(13f);
+        tv.setPadding(16, 6, 16, 6);
+        mLayout.addView(tv, new RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        final android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
+        handler.post(new Runnable() {
+            long lastFrames = 0, lastTime = 0;
+            @Override public void run() {
+                String fps = "--";
+                try {
+                    long frames = nativeBootStats()[2];
+                    long now = android.os.SystemClock.elapsedRealtime();
+                    if (lastTime != 0 && now > lastTime)
+                        fps = String.valueOf(Math.round((frames - lastFrames) * 1000f / (now - lastTime)));
+                    lastFrames = frames;
+                    lastTime = now;
+                } catch (Throwable ignored) { }
+                android.content.Intent bat = registerReceiver(null,
+                        new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED));
+                String battery = bat == null ? "n/a"
+                        : (bat.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, 0) / 10) + "\u00B0C";
+                tv.setText("FPS " + fps + "  |  Battery " + battery + "  |  SoC " + socTemp());
+                tv.bringToFront();
+                handler.postDelayed(this, 1000);
+            }
+        });
+    }
+
+    /* Hottest CPU thermal zone. Some Android builds block these files, which shows as n/a. */
+    private static String socTemp() {
+        float best = 0;
+        for (int i = 0; i < 100; i++) {
+            String dir = "/sys/class/thermal/thermal_zone" + i + "/";
+            try (java.io.BufferedReader type = new java.io.BufferedReader(new java.io.FileReader(dir + "type"))) {
+                if (!type.readLine().startsWith("cpu")) continue;
+                try (java.io.BufferedReader temp = new java.io.BufferedReader(new java.io.FileReader(dir + "temp"))) {
+                    float t = Float.parseFloat(temp.readLine().trim());
+                    if (t > 1000) t /= 1000f;
+                    if (t < 150) best = Math.max(best, t);
+                }
+            } catch (Exception ignored) { }
+        }
+        return best > 0 ? Math.round(best) + "\u00B0C" : "n/a";
+    }
+
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         if (mSurface == null) return;
@@ -172,6 +222,7 @@ public class Re2Activity extends SDLActivity {
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             olp.addRule(RelativeLayout.CENTER_IN_PARENT);
             mLayout.addView(bootOverlay, olp);
+            addStatsOverlay();
             bootHandler.postDelayed(bootPoll, 500);
         }
 
@@ -224,9 +275,11 @@ public class Re2Activity extends SDLActivity {
             getWindowManager().getDefaultDisplay().getRealMetrics(dm);
             int w = Math.max(dm.widthPixels, dm.heightPixels), h = Math.min(dm.widthPixels, dm.heightPixels);
             if (w > maxW) {
-                int sw = maxW, sh = Math.round((float) h * maxW / w / 16f) * 16;
+                int sw = maxW, sh = maxW * 9 / 16;   /* true 16:9 (1280x720), letterboxed */
                 Log.i("RE2Recomp", "render surface " + sw + "x" + sh + " (display " + w + "x" + h + ")");
-                mSurface.setLayoutParams(new RelativeLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                RelativeLayout.LayoutParams box = new RelativeLayout.LayoutParams(w, w * 9 / 16);
+                box.addRule(RelativeLayout.CENTER_IN_PARENT);
+                mSurface.setLayoutParams(box);
                 mSurface.getHolder().setFixedSize(sw, sh);
                 nativeSetenv("W64_RENDER_SIZE", sw + "x" + sh);
             }
