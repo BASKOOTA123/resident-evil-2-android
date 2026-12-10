@@ -157,7 +157,7 @@ public class Re2Activity extends SDLActivity {
 
     /* Hottest CPU thermal zone. Some Android builds block these files, which shows as n/a. */
     private static String socTemp() {
-        float best = 0;
+        java.util.ArrayList<Float> temps = new java.util.ArrayList<>();
         for (int i = 0; i < 100; i++) {
             String dir = "/sys/class/thermal/thermal_zone" + i + "/";
             try (java.io.BufferedReader type = new java.io.BufferedReader(new java.io.FileReader(dir + "type"))) {
@@ -165,11 +165,13 @@ public class Re2Activity extends SDLActivity {
                 try (java.io.BufferedReader temp = new java.io.BufferedReader(new java.io.FileReader(dir + "temp"))) {
                     float t = Float.parseFloat(temp.readLine().trim());
                     if (t > 1000) t /= 1000f;
-                    if (t < 150) best = Math.max(best, t);
+                    if (t > 0 && t < 150) temps.add(t);
                 }
             } catch (Exception ignored) { }
         }
-        return best > 0 ? Math.round(best) + "\u00B0C" : "n/a";
+        if (temps.isEmpty()) return "n/a";
+        java.util.Collections.sort(temps);   /* median: ignores sensors stuck at a fixed value */
+        return Math.round(temps.get(temps.size() / 2)) + "\u00B0C";
     }
 
     @Override protected void onCreate(Bundle b) {
