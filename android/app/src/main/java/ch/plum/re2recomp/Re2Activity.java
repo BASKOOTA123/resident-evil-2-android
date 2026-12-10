@@ -224,7 +224,7 @@ public class Re2Activity extends SDLActivity {
             getWindowManager().getDefaultDisplay().getRealMetrics(dm);
             int w = Math.max(dm.widthPixels, dm.heightPixels), h = Math.min(dm.widthPixels, dm.heightPixels);
             if (w > maxW) {
-                int sw = maxW, sh = Math.round((float) h * maxW / w / 4f) * 4;
+                int sw = maxW, sh = Math.round((float) h * maxW / w / 16f) * 16;
                 Log.i("RE2Recomp", "render surface " + sw + "x" + sh + " (display " + w + "x" + h + ")");
                 mSurface.setLayoutParams(new RelativeLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
                 mSurface.getHolder().setFixedSize(sw, sh);
