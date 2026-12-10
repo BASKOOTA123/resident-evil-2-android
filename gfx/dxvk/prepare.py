@@ -878,10 +878,12 @@ for _pf in (
             "}")
 
 # ---- Qualcomm Adreno proprietary driver: guard mega compute uber-shaders -----------------------
-# Adreno 830 proprietary compiler (E031.47.18.49 / driver 0800.72) hangs the GPU watchdog
-# (Adreno-GSL log_gpu_snapshot -> VK_ERROR_DEVICE_LOST) on >200 KB single-workgroup compute
-# uber-shaders with dozens of nested loops and OpControlBarriers (e.g. RE Engine 310 KB
-# GPU cloth/chain solver). Record uncompressed SPIR-V size once at shader creation and skip
+# Adreno 830/840 proprietary compiler hangs the GPU watchdog
+# (Adreno-GSL log_gpu_snapshot -> VK_ERROR_DEVICE_LOST) on >260 KB single-workgroup compute
+# uber-shaders with dozens of nested loops and OpControlBarriers (e.g. RE Engine 310-610 KB
+# GPU cloth/chain solver). Keep the threshold at 260 KB so RE Engine's ~209 KB tiled-lighting
+# and post-process compute shaders run normally (avoiding pink/color corruption on Adreno 840).
+# Record uncompressed SPIR-V size once at shader creation and skip
 # dispatching mega compute shaders on Qualcomm proprietary drivers (HP_ADRENO_SAFE_CS=0 opts out).
 replace("src/dxvk/dxvk_shader.h",
         "    std::string debugName() const {\n      return m_key.toString();\n    }\n",
@@ -908,7 +910,7 @@ replace("src/dxvk/dxvk_context.cpp",
         "    if (!safeCs) return false;\n"
         "    const auto& drv = dev->adapter()->devicePropertiesExt().khrDeviceDriverProperties;\n"
         "    if (drv.driverID != VK_DRIVER_ID_QUALCOMM_PROPRIETARY_KHR) return false;\n"
-        "    if (cs->spirvBytes() < 200000u) return false;\n"
+        "    if (cs->spirvBytes() < 260000u) return false;\n"
         "    static std::mutex mu;\n"
         "    static std::unordered_set<size_t> logged;\n"
         "    size_t h = cs->getHash();\n"

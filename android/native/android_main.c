@@ -438,7 +438,7 @@ static void seed_re2_config(const char *userdir, int sw, int sh, int fps_cap, co
     snprintf(dir, sizeof dir, "%s/game_overlay", userdir);
     mkdirs(dir);
     snprintf(p, sizeof p, "%s/re2_config.ini", dir);
-    snprintf(mp, sizeof mp, "%s/.cfg_re2_v7", userdir);
+    snprintf(mp, sizeof mp, "%s/.cfg_re2_v8", userdir);
     long pages = sysconf(_SC_PHYS_PAGES), ps = sysconf(_SC_PAGESIZE);
     uint64_t ram = (pages > 0 && ps > 0) ? (uint64_t)pages * (uint64_t)ps : (8ull << 30);
     const char *panvk_env = getenv("RE2_PANVK");
@@ -480,8 +480,8 @@ static void seed_re2_config(const char *userdir, int sw, int sh, int fps_cap, co
     int tex = 5, samp = 4, mesh = 2, aa = 3, shd = 3, ao = 2, flare = 0;
     int vol = 1, refl = 0, ssss = 0, dof = 1, lens = 2, cshd = 0, part = 0, fsr = 1;
     if (is_low) {
-        /* Crisp 0.5-1 GB textures + 2x AF + Shadow Cache + FSR for maximum headroom. */
-        tex = low_ram ? 2 : 3; samp = 2; mesh = 1; aa = 1; shd = 1; ao = 0; flare = 1;
+        /* 0.25 GB textures on <=8 GB devices (avoids RPD LMK kills), 1 GB on >=12 GB + 2x AF + FSR. */
+        tex = low_ram ? 1 : 3; samp = 2; mesh = 1; aa = 1; shd = 1; ao = 0; flare = 1;
         vol = 0; refl = 1; ssss = 1; dof = 1; lens = 0; cshd = 1; part = 1;
         fsr = (low_ram && sw >= 1920) ? 3 : 2;
     } else if (is_high) {
@@ -619,6 +619,9 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     if (!getenv("DXVK_CONFIG_FILE")) {
         const char *fe0 = getenv("W64_FPS_CAP");
         int fcap0 = (fe0 && atoi(fe0) == 30) ? 30 : 60;
+        long pages0 = sysconf(_SC_PHYS_PAGES), ps0 = sysconf(_SC_PAGESIZE);
+        uint64_t ram0 = (pages0 > 0 && ps0 > 0) ? (uint64_t)pages0 * (uint64_t)ps0 : (8ull << 30);
+        int low_ram0 = (ram0 <= (9ull << 30));
         char confp[1200];
         snprintf(confp, sizeof confp, "%s/dxvk.conf", w64_userdir);
         FILE *cf = fopen(confp, "w");
@@ -632,7 +635,15 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 (is_panvk || fcap0 <= 30) ? 2 : 3,
                 (is_panvk || fcap0 <= 30) ? 2 : 3);
             if (is_panvk) {
-                fprintf(cf, "dxvk.maxChunkSize = 32\n");
+                fprintf(cf,
+                    "dxvk.maxChunkSize = 32\n"
+                    "dxgi.maxDeviceMemory = 1536\n");
+            } else if (low_ram0) {
+                /* <=8 GB devices (e.g. One UI + RADV): 32 MiB DXVK allocator slabs & 2048 MiB
+                 * DXGI VRAM cap reduce fragmentation spikes and prevent Android LMK kills in RPD. */
+                fprintf(cf,
+                    "dxvk.maxChunkSize = 32\n"
+                    "dxgi.maxDeviceMemory = 2048\n");
             }
             fclose(cf);
             setenv("DXVK_CONFIG_FILE", confp, 0);

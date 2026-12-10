@@ -944,9 +944,10 @@ static uint64_t re2_vram_budget_bytes(void)
     }
     long pages = sysconf(_SC_PHYS_PAGES), ps = sysconf(_SC_PAGESIZE);
     uint64_t ram = (pages > 0 && ps > 0) ? (uint64_t)pages * (uint64_t)ps : (8ull << 30);
-    /* Keep 8 GB Android devices safely below LMK kill thresholds (3 GiB VRAM budget)
-     * while 12-24 GB devices get up to 8 GiB. */
-    uint64_t vram = (ram <= (9ull << 30)) ? (3ull << 30) : (ram / 2);
+    /* Keep <=8 GB Android devices (e.g. One UI / RADV phones reporting ~7.2 GB) safely below
+     * LMK kill thresholds when streaming RPD Main Hall (2 GiB VRAM budget), while 12-24 GB
+     * devices get 50% of RAM up to 8 GiB. */
+    uint64_t vram = (ram <= (9ull << 30)) ? (2ull << 30) : (ram / 2);
     if (vram < (2ull << 30)) vram = 2ull << 30;
     if (vram > (8ull << 30)) vram = 8ull << 30;
     return vram;
